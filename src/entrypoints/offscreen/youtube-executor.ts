@@ -2,10 +2,13 @@ import {
   YouTubeOffscreenExecutor,
   type YouTubeExecutionRequest,
 } from '../../modules/youtube/offscreen-executor';
+import type { TrackOffscreenOperation } from './local-activity';
 
 /** Separate channel: Bilibili's executor, grants and eager preflight stay unchanged. */
-export function installYouTubeOffscreenExecutor(): void {
-  const executor = new YouTubeOffscreenExecutor();
+export function installYouTubeOffscreenExecutor(
+  trackOperation: TrackOffscreenOperation = (actual) => actual,
+): YouTubeOffscreenExecutor {
+  const executor = new YouTubeOffscreenExecutor({}, trackOperation);
   chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
     if (!message || typeof message !== 'object') return false;
     const command = message as Record<string, unknown>;
@@ -69,10 +72,11 @@ export function installYouTubeOffscreenExecutor(): void {
           throw new Error('EXECUTION_COMMAND_INVALID');
       }
     };
-    void run().then(
+    void trackOperation(run()).then(
       (status) => respond({ ok: true, status: status ?? null }),
       () => respond({ ok: false, error: 'YOUTUBE_EXECUTION_REJECTED' }),
     );
     return true;
   });
+  return executor;
 }

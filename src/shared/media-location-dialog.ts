@@ -38,7 +38,7 @@ export function createMediaLocationDialog(doc: Document) {
   return { root, choices, close, body: root.querySelector<HTMLElement>('.merge-path-dialog')! };
 }
 
-const layouts = new WeakMap<HTMLElement, { update: () => void; observer?: ResizeObserver }>();
+const layouts = new WeakMap<HTMLElement, { update: () => void; dispose: () => void }>();
 /** The same measured layout is used in the Dock and the extension surfaces. */
 export function updateMediaLocationLayout(root: HTMLElement): void {
   const existing = layouts.get(root);
@@ -50,7 +50,9 @@ export function updateMediaLocationLayout(root: HTMLElement): void {
   const steps = root.querySelector<HTMLElement>('.merge-path-steps')!;
   let index = 0;
   let wasHidden = true;
+  let disposed = false;
   const update = () => {
+    if (disposed) return;
     if (root.hidden) {
       wasHidden = true;
       return;
@@ -73,18 +75,19 @@ export function updateMediaLocationLayout(root: HTMLElement): void {
     );
     steps.querySelector('span')!.textContent = `${index + 1} / ${choices.length}`;
   };
-  root.addEventListener('click', (event) => {
+  const click = (event: MouseEvent) => {
+    if (disposed) return;
     const button = (event.target as Element).closest<HTMLElement>('[data-location-step]');
     if (!button) return;
     event.stopPropagation();
     index = (index + Number(button.dataset.locationStep) + choices.length) % choices.length;
     update();
     choices[index]?.focus();
-  });
+  };
   const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(update);
-  root.addEventListener('keydown', (event) => {
+  const keydown = (event: KeyboardEvent) => {
     // The YouTube controller already owns its trap; the static Dock uses this one.
-    if (!root.hasAttribute('data-role') || root.hidden) return;
+    if (disposed || !root.hasAttribute('data-role') || root.hidden) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -103,13 +106,22 @@ export function updateMediaLocationLayout(root: HTMLElement): void {
       event.stopPropagation();
       buttons[(current + (event.shiftKey ? -1 : 1) + buttons.length) % buttons.length]?.focus();
     }
-  });
-  layouts.set(root, { update, ...(observer ? { observer } : {}) });
+  };
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    observer?.disconnect();
+    root.removeEventListener('click', click);
+    root.removeEventListener('keydown', keydown);
+  };
+  root.addEventListener('click', click);
+  root.addEventListener('keydown', keydown);
+  layouts.set(root, { update, dispose });
   observer?.observe(root);
   update();
 }
 
 export function disposeMediaLocationLayout(root: HTMLElement): void {
-  layouts.get(root)?.observer?.disconnect();
+  layouts.get(root)?.dispose();
   layouts.delete(root);
 }

@@ -1,3 +1,4 @@
+import { isPublicMergeDiagnosticStage, publicNetworkDiagnostic } from './public-diagnostics';
 import type { MergeJobProgress } from './types';
 
 /** Public progress is deliberately split into a download budget and a local-work budget. */
@@ -37,7 +38,7 @@ function projectRatio(progress: MergeJobProgress): number | null {
     case 'saving':
       return MERGE_FINALIZE_PROGRESS;
     case 'verifying':
-      return ratio == null
+      return ratio == null || progress.stage === 'saving'
         ? MERGE_VERIFY_PROGRESS_START
         : MERGE_VERIFY_PROGRESS_START + ratio * (MERGE_SAVE_PROGRESS - MERGE_VERIFY_PROGRESS_START);
   }
@@ -52,14 +53,16 @@ function normalizedBytes(value: number): number {
  *
  * A delayed event from an earlier phase may still arrive while the worker is
  * switching streams. It is allowed to contribute byte counters, but it can
- * never move either the visible phase or the visible percentage backwards.
+ * never move the visible phase or percentage backwards or replace the
+ * diagnostics for the current phase.
  */
 export function projectMergeJobProgress(
   previous: MergeJobProgress,
   incoming: MergeJobProgress,
 ): MergeJobProgress {
   const previousRatio =
-    previous.ratio == null ? null : Math.max(0, Math.min(MERGE_SAVE_PROGRESS, previous.ratio));
+    previous.ratio == null ? null : Math.min(MERGE_SAVE_PROGRESS, clampUnit(previous.ratio));
+  const previousTotal = previous.totalBytes == null ? null : normalizedBytes(previous.totalBytes);
   const incomingIsStale = PHASE_ORDER[incoming.phase] < PHASE_ORDER[previous.phase];
   const nextRatio = incomingIsStale ? previousRatio : projectRatio(incoming);
   const monotonicRatio =
@@ -68,21 +71,38 @@ export function projectMergeJobProgress(
       : previousRatio == null
         ? nextRatio
         : Math.max(previousRatio, nextRatio);
+  const accepted = incomingIsStale ? previous : incoming;
+  const stage = isPublicMergeDiagnosticStage(accepted.stage)
+    ? accepted.stage
+    : accepted.phase === previous.phase && isPublicMergeDiagnosticStage(previous.stage)
+      ? previous.stage
+      : undefined;
+  const network =
+    publicNetworkDiagnostic(accepted.network) ??
+    (incomingIsStale ? undefined : publicNetworkDiagnostic(previous.network));
+  const lastProgressAt = Math.max(
+    typeof previous.lastProgressAt === 'number' && Number.isFinite(previous.lastProgressAt)
+      ? previous.lastProgressAt
+      : -1,
+    typeof accepted.lastProgressAt === 'number' && Number.isFinite(accepted.lastProgressAt)
+      ? accepted.lastProgressAt
+      : -1,
+  );
 
   return {
-    phase: incomingIsStale ? previous.phase : incoming.phase,
+    phase: accepted.phase,
     ratio: monotonicRatio,
     readBytes: Math.max(normalizedBytes(previous.readBytes), normalizedBytes(incoming.readBytes)),
     totalBytes:
       incoming.totalBytes == null
-        ? previous.totalBytes
-        : previous.totalBytes == null
-          ? Math.max(0, Number.isFinite(incoming.totalBytes) ? incoming.totalBytes : 0)
-          : Math.max(
-              previous.totalBytes,
-              Math.max(0, Number.isFinite(incoming.totalBytes) ? incoming.totalBytes : 0),
-            ),
-    message: incomingIsStale ? previous.message : incoming.message,
+        ? previousTotal
+        : previousTotal == null
+          ? normalizedBytes(incoming.totalBytes)
+          : Math.max(previousTotal, normalizedBytes(incoming.totalBytes)),
+    message: accepted.message,
+    ...(stage === undefined ? {} : { stage }),
+    ...(network === undefined ? {} : { network }),
+    ...(lastProgressAt < 0 ? {} : { lastProgressAt }),
   };
 }
 

@@ -1,5 +1,5 @@
 import type { MergeJob } from './types';
-import { touchMergeJob, transitionMergeJob } from './state-machine';
+import { isMergeJobState, touchMergeJob, transitionMergeJob } from './state-machine';
 import type { MergeJobStore } from './store';
 
 /** A dispatch/queued ACK is not evidence that media work and cleanup stopped. */
@@ -24,6 +24,8 @@ export function isMergeJobStopping(job: MergeJob): boolean {
 
 export function mergeJobAcceptsWork(job: MergeJob): boolean {
   return (
+    job.storageRecoveryRequired !== true &&
+    isMergeJobState(job.state) &&
     job.cancellationRequestedAt == null &&
     !['completed', 'cancelled', 'blocked_drm'].includes(job.state)
   );
@@ -62,6 +64,13 @@ export function assertMergeJobWriteAllowed(
   if (previous.state === 'completed' && incoming.state !== 'completed')
     throw new MergeJobCancelledError();
   if (
+    previous.state === 'blocked_drm' &&
+    incoming.state !== 'blocked_drm' &&
+    incoming.state !== 'cancelled'
+  ) {
+    throw new MergeJobCancelledError();
+  }
+  if (
     previous.state === 'cancelled' &&
     incoming.state !== 'cancelled' &&
     !(incoming.state === 'completed' && incoming.publicationCommitted === true)
@@ -94,33 +103,93 @@ export async function cancelMergeJobWithLifecycle(
   if (current.state === 'completed' || current.state === 'cancelled') return current;
   current = requestMergeJobCancellation(current);
   await lifecycle.store.save(current);
-  await lifecycle.publish(current);
+  // Dispatch physical cessation immediately after the durable fence. UI delivery
+  // is not a prerequisite for stopping network/worker activity. Observe rejection
+  // immediately even if publication is slow; retain ordered UI publications below.
+  const requested = current;
+  const settlementOutcome = (async () => {
+    let failure: { error: unknown; message: string } | undefined;
+    let publishFinal = false;
+    let releasing = false;
+    try {
+      await lifecycle.stop(requested);
+      current = (await lifecycle.store.get(current.id)) ?? current;
+      if (current.state !== 'completed') {
+        releasing = true;
+        current = await lifecycle.release(current);
+        releasing = false;
+        current = settleMergeJobCancellation(current);
+        await lifecycle.store.save(current);
+        publishFinal = true;
+      }
+    } catch (error) {
+      current = (await lifecycle.store.get(current.id)) ?? current;
+      if (current.state === 'completed') return { current, publishFinal: false };
+      current = touchMergeJob({
+        ...current,
+        cancellationFailure:
+          releasing || (error instanceof Error && error.message === 'CLEANUP_FAILED')
+            ? 'CLEANUP_FAILED'
+            : 'STOP_TIMEOUT',
+      });
+      await lifecycle.store.save(current);
+      publishFinal = true;
+      failure = {
+        error,
+        message: current.cancellationFailure === 'CLEANUP_FAILED'
+          ? '任务已停止，临时资源清理失败，请重试返回。'
+          : '尚未确认任务停止，请重试返回。',
+      };
+    }
+    return { current, publishFinal, failure };
+  })().then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  );
+  // A UI/capability publication failure must not prevent the persisted stop
+  // request from reaching the actual worker. Keep that failure observable after
+  // cessation and cleanup rather than treating it as a stop failure.
+  let publicationFailure: { error: unknown } | undefined;
   try {
-    await lifecycle.stop(current);
-    current = (await lifecycle.store.get(current.id)) ?? current;
-    if (current.state === 'completed') return current;
-    current = await lifecycle.release(current);
-    current = settleMergeJobCancellation(current);
-    await lifecycle.store.save(current);
-    await lifecycle.publish(current);
-    return current;
+    await lifecycle.publish(requested);
   } catch (error) {
-    current = (await lifecycle.store.get(current.id)) ?? current;
-    if (current.state === 'completed') return current;
-    current = touchMergeJob({
-      ...current,
-      cancellationFailure:
-        error instanceof Error && error.message === 'CLEANUP_FAILED'
-          ? 'CLEANUP_FAILED'
-          : 'STOP_TIMEOUT',
-    });
-    await lifecycle.store.save(current);
-    await lifecycle.publish(current);
-    throw new Error(
-      current.cancellationFailure === 'CLEANUP_FAILED'
-        ? '任务已停止，临时资源清理失败，请重试返回。'
-        : '尚未确认任务停止，请重试返回。',
-      { cause: error },
-    );
+    publicationFailure = { error };
   }
+  const settled = await settlementOutcome;
+  if (!settled.ok) throw settled.error;
+  const { publishFinal, failure } = settled.value;
+  current = settled.value.current;
+  if (failure) {
+    const { error, message } = failure;
+    const failures: unknown[] = [error];
+    if (publicationFailure) failures.push(publicationFailure.error);
+    try {
+      await lifecycle.publish(current);
+    } catch (notificationError) {
+      failures.push(notificationError);
+    }
+    // A secondary notification failure must not replace the actual reason
+    // cancellation could not settle. Keep all failures for diagnostics while
+    // the public message and cause describe the retryable stop/cleanup failure.
+    if (failures.length > 1) throw new AggregateError(failures, message, { cause: error });
+    throw new Error(message, { cause: error });
+  }
+  // Terminal notification is outside the stop/cleanup catch: the saved task
+  // must stay cancelled if the renderer or publication cleanup rejects.
+  if (publishFinal) {
+    try {
+      await lifecycle.publish(current);
+    } catch (error) {
+      if (publicationFailure) {
+        throw new AggregateError(
+          [publicationFailure.error, error],
+          '任务已停止，但界面状态通知失败，请刷新查看。',
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+  }
+  if (publicationFailure) throw publicationFailure.error;
+  return current;
 }

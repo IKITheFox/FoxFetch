@@ -2,6 +2,12 @@ import type { BilibiliMediaRepresentation, MediaAsset } from '../../shared/types
 import { formatBytes, stableId } from '../../shared/utils';
 import { compactQualityLabel } from '../../shared/quality-label';
 import {
+  bilibiliMediaResourceFamily,
+  readBilibiliSourceIdentity,
+  type BilibiliSourceIdentity,
+} from './bilibili-source-identity';
+export { bilibiliMediaResourceFamily } from './bilibili-source-identity';
+import {
   assessMediaAssetTrust,
   providerIdentityMatchesPage,
   type MediaProductPlaybackAnchor,
@@ -41,6 +47,8 @@ export interface MediaProductTrack {
   composition?: MediaProductVideoComposition;
   /** Provider stream/manifest identity used to prevent unsafe cross-stream pairing. */
   streamIdentity?: string;
+  /** Versioned evidence; not a substitute for the task's persisted source binding. */
+  bilibiliIdentity?: BilibiliSourceIdentity;
   /** Preferred downloadable source for this representation. */
   asset: MediaAsset;
   /** CDN mirrors and equivalent signed URLs, with the preferred source first. */
@@ -355,26 +363,29 @@ function parseBilibiliProviderIdentity(value?: string): BilibiliProviderIdentity
   return match?.[1] && match[2] ? { bvid: match[1].toUpperCase(), cid: match[2] } : undefined;
 }
 
-/**
- * Exact Bilibili DASH resource family. The host is intentionally omitted
- * because one representation can be served by equivalent bilivideo mirrors;
- * the complete path family remains mandatory.
- */
-export function bilibiliMediaResourceFamily(rawUrl: string): string | undefined {
-  const url = safeUrl(rawUrl);
-  if (!url) return undefined;
-  const hostname = url.hostname.toLowerCase();
-  if (hostname !== 'bilivideo.com' && !hostname.endsWith('.bilivideo.com')) return undefined;
-  const match = /^(.*)-\d+\.m4s$/iu.exec(url.pathname);
-  return match?.[1] ? match[1].toLowerCase() : undefined;
-}
-
 function bilibiliNativeRepresentationId(rawUrl: string): number | undefined {
   const pathname = safeUrl(rawUrl)?.pathname;
   const value = pathname ? /-(\d+)\.m4s$/iu.exec(pathname)?.[1] : undefined;
   if (!value) return undefined;
   const id = Number(value);
   return Number.isSafeInteger(id) ? id : undefined;
+}
+
+function authoritativeBilibiliFamily(
+  candidate: MediaAsset,
+  identity: BilibiliProviderIdentity,
+): string | undefined {
+  const representation = candidate.representation;
+  if (
+    representation?.provider !== 'bilibili' ||
+    representation.bvid?.toUpperCase() !== identity.bvid ||
+    representation.cid !== identity.cid ||
+    !candidate.detectedBy.some((source) => source !== 'network') ||
+    readBilibiliSourceIdentity(candidate)?.basis !== 'provider'
+  ) {
+    return undefined;
+  }
+  return bilibiliMediaResourceFamily(candidate.url);
 }
 
 /**
@@ -394,18 +405,19 @@ export function enrichBilibiliNetworkAsset(
   const identity = parseBilibiliProviderIdentity(providerIdentity);
   if (!identity || !providerIdentityMatchesPage(pageUrl, providerIdentity)) return undefined;
   const family = bilibiliMediaResourceFamily(asset.url);
-  if (!family) return undefined;
-  const authoritative = authoritativeAssets.find((candidate) => {
-    const representation = candidate.representation;
-    return (
-      candidate.detectedBy.some((source) => source !== 'network') &&
-      representation?.provider === 'bilibili' &&
-      representation.bvid?.toUpperCase() === identity.bvid &&
-      representation.cid === identity.cid &&
-      bilibiliMediaResourceFamily(candidate.url) === family
-    );
-  });
-  if (!authoritative) return undefined;
+  if (
+    !family ||
+    !authoritativeAssets.some((candidate) => authoritativeBilibiliFamily(candidate, identity) === family)
+  ) {
+    return undefined;
+  }
+  return withBilibiliNetworkRepresentation(asset, identity);
+}
+
+function withBilibiliNetworkRepresentation(
+  asset: MediaAsset & { kind: 'video' | 'audio' },
+  identity: BilibiliProviderIdentity,
+): MediaAsset & { kind: 'video' | 'audio' } {
   const id = bilibiliNativeRepresentationId(asset.url);
   const codecs = /codecs\s*=\s*"?([^";]+)/iu.exec(asset.mime ?? '')?.[1]?.trim();
   const codecProfile = codecs?.split(',')[0]?.trim();
@@ -429,24 +441,63 @@ export function enrichBilibiliNetworkAsset(
   return { ...asset, representation };
 }
 
-function youtubeRepresentationIdentity(asset: MediaAsset): string | undefined {
-  const url = safeUrl(asset.url);
-  if (!url || !url.hostname.toLowerCase().endsWith('googlevideo.com')) return undefined;
-  const itag = url.searchParams.get('itag');
-  if (!itag) return undefined;
-  const streamId = url.searchParams.get('id') ?? '';
-  return `youtube:${streamId}:${itag}`;
+function enrichBilibiliNetworkAssets(
+  assets: (MediaAsset & { kind: 'video' | 'audio' })[],
+  info: MediaProductPageInfo,
+  identity: BilibiliProviderIdentity | undefined,
+): (MediaAsset & { kind: 'video' | 'audio' })[] {
+  if (!identity || !providerIdentityMatchesPage(info.pageUrl, info.providerIdentity)) return assets;
+
+  // Scan only as far as each lookup needs. Later lookups share the visited inputs,
+  // and enriched outputs never become authority for another track.
+  let next = 0;
+  let families: Set<string> | undefined;
+  return assets.map((asset) => {
+    if (asset.representation || !asset.detectedBy.includes('network')) return asset;
+    const family = bilibiliMediaResourceFamily(asset.url);
+    if (!family) return asset;
+
+    families ??= new Set();
+    if (!families.has(family)) {
+      while (next < assets.length) {
+        const observed = authoritativeBilibiliFamily(assets[next++]!, identity);
+        if (!observed) continue;
+        families.add(observed);
+        if (observed === family) break;
+      }
+    }
+    return families.has(family) ? withBilibiliNetworkRepresentation(asset, identity) : asset;
+  });
 }
 
-function bilibiliRepresentationIdentity(asset: MediaAsset): string | undefined {
-  if (asset.representation?.provider === 'bilibili') {
-    return asset.representation.key;
-  }
+/** Provider grouping, pairing and muxed-itag evidence must share one URL boundary. */
+function youtubeMediaIdentity(asset: MediaAsset): { streamId: string; itag: string } | undefined {
   const url = safeUrl(asset.url);
   if (!url) return undefined;
-  const filename = url.pathname.split('/').pop()?.toLowerCase();
-  return filename ? `bilibili:${filename}` : undefined;
+  const hostname = url.hostname.toLowerCase();
+  if (
+    (hostname !== 'googlevideo.com' && !hostname.endsWith('.googlevideo.com')) ||
+    url.pathname !== '/videoplayback' ||
+    url.searchParams.getAll('id').length !== 1 ||
+    url.searchParams.getAll('itag').length !== 1
+  )
+    return undefined;
+  const streamId = url.searchParams.get('id');
+  const itag = url.searchParams.get('itag');
+  return streamId && itag ? { streamId, itag } : undefined;
 }
+
+type ReadYouTubeIdentity = typeof youtubeMediaIdentity;
+
+function youtubeRepresentationIdentity(
+  asset: MediaAsset,
+  readIdentity: ReadYouTubeIdentity,
+): string | undefined {
+  const identity = readIdentity(asset);
+  return identity ? `youtube:${identity.streamId}:${identity.itag}` : undefined;
+}
+
+type ReadBilibiliIdentity = typeof readBilibiliSourceIdentity;
 
 function mimeWithCodecs(asset: MediaAsset): string {
   return asset.mime?.trim().toLowerCase() ?? '';
@@ -456,14 +507,24 @@ function normalizedDuration(value?: number): string {
   return value != null && Number.isFinite(value) ? String(Math.round(value * 10) / 10) : '';
 }
 
-function logicalTrackIdentity(asset: MediaAsset, provider: MediaProductProvider): string {
+function logicalTrackIdentity(
+  asset: MediaAsset,
+  provider: MediaProductProvider,
+  readIdentity: ReadYouTubeIdentity,
+  readBilibili: ReadBilibiliIdentity,
+): string {
   const providerIdentity =
     provider === 'youtube'
-      ? youtubeRepresentationIdentity(asset)
+      ? youtubeRepresentationIdentity(asset, readIdentity)
       : provider === 'bilibili'
-        ? bilibiliRepresentationIdentity(asset)
+        ? readBilibili(asset)?.representationIdentity
         : undefined;
   if (providerIdentity) return `${asset.kind}:${providerIdentity}`;
+  if (provider === 'bilibili') {
+    // An unproven resource is still visible on its own. Do not manufacture a
+    // mirror group by normalizing query parameters after provider validation failed.
+    return JSON.stringify(['bilibili', 2, 'unverified', asset.kind, asset.id, asset.url]);
+  }
 
   const url = safeUrl(asset.url);
   if (url) {
@@ -480,35 +541,21 @@ function logicalTrackIdentity(asset: MediaAsset, provider: MediaProductProvider)
   return `${asset.kind}:${url?.href ?? asset.url}:${metadata}`;
 }
 
-function bilibiliStreamIdentity(asset: MediaAsset): string | undefined {
-  if (asset.representation?.bvid) {
-    return `bilibili:${asset.representation.bvid}:${asset.representation.cid ?? ''}`;
-  }
-  const filename = safeUrl(asset.url)?.pathname.split('/').pop()?.toLowerCase();
-  if (!filename) return undefined;
-  // Bilibili's final DASH representation component is not fixed-width. Audio
-  // ids such as 30216/30280 commonly use five digits, while video ids can be
-  // short quality ids (for example 80) or six-digit codec/quality ids such as
-  // 100145. The preceding filename family identifies the owning media item and
-  // remains stable across the matching audio/video representations and mirrors.
-  const match = /^(.*)-\d+\.m4s$/u.exec(filename);
-  const family = match?.[1];
-  return family ? `bilibili:${family}` : undefined;
-}
-
 function trackStreamIdentity(
   asset: MediaAsset,
   provider: MediaProductProvider,
   pageKey: string,
+  readIdentity: ReadYouTubeIdentity,
+  readBilibili: ReadBilibiliIdentity,
 ): string | undefined {
   if (provider === 'youtube') {
-    const url = safeUrl(asset.url);
-    const streamId = url?.searchParams.get('id');
+    const streamId = readIdentity(asset)?.streamId;
     if (streamId) return `youtube:${streamId}`;
   }
   if (provider === 'bilibili') {
-    const identity = bilibiliStreamIdentity(asset);
-    if (identity) return identity;
+    // Rejected Bilibili evidence must not fall back to manifest-page identity
+    // or same-origin duration: either would re-admit an unrelated audio track.
+    return readBilibili(asset)?.streamIdentity;
   }
   // Provider stream identities take precedence over provenance. This keeps a
   // manifest-discovered video compatible with its later network-discovered
@@ -539,10 +586,12 @@ function sourcePreference(left: MediaAsset, right: MediaAsset): number {
 function groupLogicalTracks(
   assets: readonly (MediaAsset & { kind: 'video' | 'audio' })[],
   provider: MediaProductProvider,
+  readIdentity: ReadYouTubeIdentity,
+  readBilibili: ReadBilibiliIdentity,
 ): LogicalTrackGroup[] {
   const groups = new Map<string, LogicalTrackGroup>();
   for (const asset of assets) {
-    const identity = logicalTrackIdentity(asset, provider);
+    const identity = logicalTrackIdentity(asset, provider, readIdentity, readBilibili);
     const existing = groups.get(identity);
     if (existing) existing.assets.push(asset);
     else {
@@ -585,18 +634,15 @@ function hasAudioCodec(asset: MediaAsset): boolean {
   );
 }
 
-function youtubeItag(asset: MediaAsset): string | undefined {
-  return safeUrl(asset.url)?.searchParams.get('itag') ?? undefined;
-}
-
 function videoComposition(
   asset: MediaAsset,
   provider: MediaProductProvider,
+  readIdentity: ReadYouTubeIdentity,
 ): MediaProductVideoComposition {
   if (hasAudioCodec(asset)) return 'muxed';
   if (provider === 'bilibili' || pathExtension(asset) === 'm4s') return 'video-only';
   if (provider === 'youtube') {
-    const itag = youtubeItag(asset);
+    const itag = readIdentity(asset)?.itag;
     return itag && MUXED_YOUTUBE_ITAGS.has(itag) ? 'muxed' : 'video-only';
   }
   if (codecList(asset).length > 0) return 'video-only';
@@ -616,9 +662,12 @@ function createTrack(
   group: LogicalTrackGroup,
   provider: MediaProductProvider,
   pageKey: string,
+  readIdentity: ReadYouTubeIdentity,
+  readBilibili: ReadBilibiliIdentity,
 ): MediaProductTrack {
   const asset = group.assets[0]!;
-  const streamIdentity = trackStreamIdentity(asset, provider, pageKey);
+  const streamIdentity = trackStreamIdentity(asset, provider, pageKey, readIdentity, readBilibili);
+  const bilibiliIdentity = provider === 'bilibili' ? readBilibili(asset) : undefined;
   const format = mediaFormat(asset);
   const resolution =
     asset.width != null && asset.height != null ? `${asset.width}×${asset.height}` : undefined;
@@ -652,8 +701,11 @@ function createTrack(
     ...(asset.duration == null ? {} : { duration: asset.duration }),
     ...(asset.size == null ? {} : { size: asset.size }),
     ...(asset.mime ? { mime: asset.mime } : {}),
-    ...(group.kind === 'video' ? { composition: videoComposition(asset, provider) } : {}),
+    ...(group.kind === 'video'
+      ? { composition: videoComposition(asset, provider, readIdentity) }
+      : {}),
     ...(streamIdentity ? { streamIdentity } : {}),
+    ...(bilibiliIdentity ? { bilibiliIdentity: { ...bilibiliIdentity } } : {}),
     ...(representation ? { representation: { ...representation } } : {}),
     asset,
     sources: group.assets,
@@ -748,13 +800,13 @@ function compareCompleteVideoQuality(left: MediaProductTrack, right: MediaProduc
 
 function completeSelectionForVideo(
   video: MediaProductTrack,
-  audioTracks: readonly MediaProductTrack[],
+  getCompatibleAudio: () => readonly MediaProductTrack[],
 ): MediaProductCompleteSelection | undefined {
   if (video.composition === 'muxed') return { mode: 'direct', videoTrackId: video.id };
   if (video.composition !== 'video-only' || video.streamIdentity == null) return undefined;
   if (!bilibiliTrackCanBeSafelyRemuxed(video)) return undefined;
   const isDolbyVision = video.representation?.dynamicRange === 'Dolby Vision';
-  const audio = compatibleAudioTracks(audioTracks).find(
+  const audio = getCompatibleAudio().find(
     (candidate) =>
       candidate.streamIdentity === video.streamIdentity &&
       (!isDolbyVision || candidate.representation?.audioType === 'AAC'),
@@ -804,10 +856,10 @@ function mergeBlockedReason(track: MediaProductTrack): string | undefined {
 
 function completeSelection(
   videoTracks: readonly MediaProductTrack[],
-  audioTracks: readonly MediaProductTrack[],
+  getCompatibleAudio: () => readonly MediaProductTrack[],
 ): MediaProductCompleteSelection | undefined {
   const candidates = videoTracks
-    .filter((track) => completeSelectionForVideo(track, audioTracks) != null)
+    .filter((track) => completeSelectionForVideo(track, getCompatibleAudio) != null)
     .sort((left, right) => {
       const leftPixels = (left.width ?? 0) * (left.height ?? 0);
       const rightPixels = (right.width ?? 0) * (right.height ?? 0);
@@ -822,7 +874,7 @@ function completeSelection(
     });
   const video = candidates[0];
   if (!video) return undefined;
-  return completeSelectionForVideo(video, audioTracks);
+  return completeSelectionForVideo(video, getCompatibleAudio);
 }
 
 function qualityHeightLabel(width?: number, height?: number): string {
@@ -849,7 +901,7 @@ function qualityKey(track: MediaProductTrack): string {
 
 function createQualities(
   videoTracks: readonly MediaProductTrack[],
-  audioTracks: readonly MediaProductTrack[],
+  getCompatibleAudio: () => readonly MediaProductTrack[],
 ): MediaProductQuality[] {
   const groups = new Map<string, MediaProductTrack[]>();
   for (const track of videoTracks) {
@@ -867,7 +919,7 @@ function createQualities(
   return [...groups.entries()]
     .map(([key, tracks]): MediaProductQuality | undefined => {
       const completeCandidates = tracks
-        .filter((track) => completeSelectionForVideo(track, audioTracks) != null)
+        .filter((track) => completeSelectionForVideo(track, getCompatibleAudio) != null)
         .sort(compareCompleteVideoQuality);
       const completeVideo = completeCandidates[0];
       const videoOnly = tracks.find((track) => track.composition === 'video-only');
@@ -886,7 +938,7 @@ function createQualities(
           ? `${display.width}×${display.height}`
           : undefined;
       const complete = completeVideo
-        ? completeSelectionForVideo(completeVideo, audioTracks)
+        ? completeSelectionForVideo(completeVideo, getCompatibleAudio)
         : undefined;
       const blockedReason = mergeBlockedReason(display);
       return {
@@ -962,10 +1014,14 @@ export function buildMediaProducts(
 ): MediaProduct[] {
   const page = pageIdentity(info.pageUrl);
   const currentBilibiliIdentity = parseBilibiliProviderIdentity(info.providerIdentity);
+  const invalidPart = page.provider === 'bilibili' && info.providerIdentity != null &&
+    (!currentBilibiliIdentity || !providerIdentityMatchesPage(info.pageUrl, info.providerIdentity));
   const initialEligible = assets
     .filter((asset) => isEligibleTrack(asset, page, info))
     .filter((asset) => {
       const representation = asset.representation;
+      if (invalidPart && (representation?.provider === 'bilibili' || asset.detectedBy.includes('manifest')))
+        return false;
       if (!currentBilibiliIdentity || representation?.provider !== 'bilibili') return true;
       return (
         representation.bvid?.toUpperCase() === currentBilibiliIdentity.bvid &&
@@ -974,30 +1030,48 @@ export function buildMediaProducts(
     });
   const eligible =
     page.provider === 'bilibili'
-      ? initialEligible.map(
-          (asset) =>
-            enrichBilibiliNetworkAsset(
-              asset,
-              initialEligible,
-              info.pageUrl,
-              info.providerIdentity,
-            ) ?? asset,
-        )
+      ? enrichBilibiliNetworkAssets(initialEligible, info, currentBilibiliIdentity)
       : initialEligible;
   const trusted = trustedProviderTracks(eligible, page.provider);
-  const groups = groupLogicalTracks(trusted, page.provider);
+  // Grouping, stream pairing and muxed-format detection consume the same proof.
+  // Cache exact URLs only within this synchronous build, including refusals.
+  // Non-YouTube builds never allocate a cache; nothing escapes into products.
+  let youtubeIdentities: Map<string, ReturnType<ReadYouTubeIdentity> | null> | undefined;
+  const readIdentity: ReadYouTubeIdentity = (asset) => {
+    const cache = (youtubeIdentities ??= new Map());
+    let identity = cache.get(asset.url);
+    if (identity === undefined) {
+      identity = youtubeMediaIdentity(asset) ?? null;
+      cache.set(asset.url, identity);
+    }
+    return identity ?? undefined;
+  };
+  // Asset-object keys also distinguish different provider metadata on one URL.
+  // This cache never survives this synchronous build (including negative reads).
+  let bilibiliIdentities: Map<object, BilibiliSourceIdentity | null> | undefined;
+  const readBilibili: ReadBilibiliIdentity = (asset) => {
+    const cache = (bilibiliIdentities ??= new Map());
+    if (!cache.has(asset)) cache.set(asset, readBilibiliSourceIdentity(asset) ?? null);
+    return cache.get(asset) ?? undefined;
+  };
+  const groups = groupLogicalTracks(trusted, page.provider, readIdentity, readBilibili);
   const videoTracks = groups
     .filter((group) => group.kind === 'video')
-    .map((group) => createTrack(group, page.provider, page.key))
+    .map((group) => createTrack(group, page.provider, page.key, readIdentity, readBilibili))
     .sort(compareVideoTracks);
   const audioTracks = groups
     .filter((group) => group.kind === 'audio')
-    .map((group) => createTrack(group, page.provider, page.key))
+    .map((group) => createTrack(group, page.provider, page.key, readIdentity, readBilibili))
     .sort(compareAudioTracks);
 
   if (videoTracks.length === 0 && audioTracks.length === 0) return [];
-  const complete = completeSelection(videoTracks, audioTracks);
-  const qualities = createQualities(videoTracks, audioTracks);
+  // All quality candidates share one immutable audio snapshot within this call.
+  // Rank only if a video needs pairing, and keep the public audio ordering intact.
+  // Never retain this cache across builds: the caller may update the same assets.
+  let rankedAudio: MediaProductTrack[] | undefined;
+  const getCompatibleAudio = () => (rankedAudio ??= compatibleAudioTracks(audioTracks));
+  const complete = completeSelection(videoTracks, getCompatibleAudio);
+  const qualities = createQualities(videoTracks, getCompatibleAudio);
   const availableQualities = qualities.filter(
     (quality) => quality.complete != null || quality.videoOnlyTrackId != null,
   );

@@ -7,6 +7,16 @@ function integer(value: string): number | undefined {
   return Number.isSafeInteger(result) && result >= 0 ? result : undefined;
 }
 
+/** Only use a quoted strong tag or a canonical HTTP date for partial reads. */
+export function rangeValidator(etag: string | null, modified: string | null): string | undefined {
+  if (etag && /^"[\x21\x23-\x7e\x80-\xff]*"$/u.test(etag)) return etag;
+  if (modified && modified.length === 29) {
+    const time = Date.parse(modified);
+    if (Number.isFinite(time) && new Date(time).toUTCString() === modified) return modified;
+  }
+  return undefined;
+}
+
 /** Keep non-range/HLS reads unchanged; never hand a sequential body to UrlSource. */
 export function createStrictRangeFetch(
   fetchFn: typeof fetch,
@@ -17,15 +27,19 @@ export function createStrictRangeFetch(
     { total: number; etag: string | null; modified: string | null }
   >();
   return async (input, init) => {
-    const headers = new Headers(input instanceof Request ? input.headers : undefined);
-    new Headers(init?.headers).forEach((value, key) => headers.set(key, value));
-    const requested = headers.get('range')?.match(/^bytes=(\d+)-(\d*)$/u);
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    const range = headers.get('range');
+    const requested = range?.match(/^bytes=(\d+)-(\d*)$/iu);
     const response = await fetchFn(input, init);
-    if (!requested || !response.ok) return response;
-    const requestStart = integer(requested[1]!);
-    const requestEnd = requested[2] ? integer(requested[2]) : undefined;
+    if (range === null || !response.ok) return response;
+    const requestStart = requested ? integer(requested[1]!) : undefined;
+    const requestEnd = requested?.[2] ? integer(requested[2]) : undefined;
     const stop = () => {
-      void response.body?.cancel().catch(() => undefined);
+      try {
+        void response.body?.cancel().catch(() => undefined);
+      } catch {
+        // A synchronous cancellation failure must not hide the range error.
+      }
     };
     if (response.status === 200) {
       stop();
@@ -60,7 +74,7 @@ export function createStrictRangeFetch(
       total > 0 &&
       end >= start &&
       end < total &&
-      (requestEnd == null || end <= requestEnd) &&
+      (requested?.[2] === '' || (requestEnd !== undefined && end <= requestEnd)) &&
       (lengthHeader == null || length === end - start + 1) &&
       (!previous ||
         (previous.total === total && previous.etag === etag && previous.modified === modified));
@@ -81,7 +95,7 @@ export function createStrictRangeFetch(
         },
       );
     }
-    if (previous && !(etag && !etag.startsWith('W/')) && !modified) {
+    if (previous && !rangeValidator(etag, modified)) {
       stop();
       throw mergeError('RANGE_RESPONSE_INVALID', '来源未提供跨分段一致性标记，需从零完整读取。', {
         reason: 'RANGE_UNSUPPORTED',
@@ -96,14 +110,19 @@ export function createStrictRangeFetch(
       });
     }
     identities.set(url, { total, etag, modified });
-    onResponse?.({
-      readMode: 'range',
-      responseStatus: 206,
-      requestStart,
-      responseStart: start,
-      responseEnd: end,
-      totalBytes: total,
-    });
+    try {
+      onResponse?.({
+        readMode: 'range',
+        responseStatus: 206,
+        requestStart,
+        responseStart: start,
+        responseEnd: end,
+        totalBytes: total,
+      });
+    } catch (error) {
+      stop();
+      throw error;
+    }
     return response;
   };
 }

@@ -1,3 +1,10 @@
+import { bootStaticBilibiliIsolatedTransport } from '../modules/detector/bilibili-owned-notification-transport';
+import { bootStaticBilibiliNavigationEdge } from '../modules/detector/bilibili-navigation-edge';
+import { enrollStaticBilibiliHistoryVerifier } from '../modules/detector/bilibili-history-attestation';
+import { bootStaticBilibiliOccurrenceReader } from '../modules/detector/bilibili-history-occurrences';
+
+declare const __FOXFETCH_AGENT_BUILD_ID__: string | undefined;
+
 /**
  * Wake the isolated media agent on the two first-class v0.4 sites. The MAIN
  * world MSE hook is installed separately at document_start; this lightweight
@@ -13,8 +20,29 @@ export default defineContentScript({
     'https://*.youtube-nocookie.com/*',
   ],
   runAt: 'document_start',
+  world: 'ISOLATED',
   main() {
     if (window.top !== window) return;
+    // YouTube has no paired MAIN guard; unknown/late state keeps ordinary wake.
+    try {
+      const hostname = window.location.hostname;
+      if (
+        import.meta.env.PROD &&
+        typeof hostname === 'string' &&
+        (hostname === 'bilibili.com' || hostname.endsWith('.bilibili.com'))
+      ) {
+        const buildId =
+          typeof __FOXFETCH_AGENT_BUILD_ID__ === 'string' ? __FOXFETCH_AGENT_BUILD_ID__ : '';
+        bootStaticBilibiliNavigationEdge(buildId);
+        const verify = enrollStaticBilibiliHistoryVerifier(buildId);
+        if (verify) {
+          bootStaticBilibiliOccurrenceReader(buildId);
+          bootStaticBilibiliIsolatedTransport(buildId, globalThis, undefined, verify);
+        } else bootStaticBilibiliIsolatedTransport(buildId);
+      }
+    } catch {
+      // Private transport failure must not interrupt the existing wake path.
+    }
     let recoveryReloadRequested = false;
     const isInvalidated = (error: unknown): boolean =>
       /extension context invalidated|context invalidated/iu.test(

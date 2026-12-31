@@ -68,18 +68,19 @@ export async function commitMergeDirectoryPolicy(options: {
   } catch (error) {
     let rollbackFailed = false;
     if (directoryAttempted) {
-      await (
-        previousDirectory
-          ? options.store.restore(previousDirectory)
-          : options.store.remove(options.handleId)
-      ).catch(() => {
+      try {
+        if (previousDirectory) await options.store.restore(previousDirectory);
+        else await options.store.remove(options.handleId);
+      } catch {
         rollbackFailed = true;
-      });
+      }
     }
     if (policyAttempted) {
-      await options.writePolicy(previousPolicy).catch(() => {
+      try {
+        await options.writePolicy(previousPolicy);
+      } catch {
         rollbackFailed = true;
-      });
+      }
     }
     if (rollbackFailed) {
       throw new Error('保存位置提交失败，原授权恢复尚未确认；请重新选择保存位置后再下载。', {

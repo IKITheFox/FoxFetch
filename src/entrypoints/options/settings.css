@@ -3,6 +3,8 @@
   min-height: 100vh;
   color: var(--text);
   background: var(--canvas);
+}
+.settings-page.settings-dirty:not(.settings-embedded) {
   padding-bottom: 110px;
 }
 .settings-copyright {
@@ -24,6 +26,7 @@
   min-height: 0;
   padding: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
   overflow: clip;
 }
@@ -61,15 +64,19 @@
   padding: 12px 16px;
 }
 .settings-confirm-shade {
-  position: absolute;
+  position: fixed;
   inset: 0;
   z-index: 100;
   background: #0008;
-  display: grid;
-  place-items: center;
+  display: flex;
+  overflow: auto;
+  overscroll-behavior: contain;
   padding: 16px;
 }
 .settings-confirm {
+  margin: auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
   background: var(--surface-elevated);
   color: var(--text);
   padding: 24px;
@@ -237,5 +244,78 @@
   }
   .settings-segments button {
     padding: 10px;
+  }
+}
+
+/* Zoom can leave less height than the full header and wrapped actions. */
+@media (max-height: 260px), (max-width: 320px) {
+  .settings-embedded .settings-top {
+    padding: 3px 10px;
+  }
+  .settings-embedded .settings-content {
+    padding: 6px 10px;
+    scroll-padding-block: 6px;
+  }
+  .settings-embedded .settings-panel {
+    padding: 4px 10px;
+  }
+  .settings-embedded .settings-segments {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  .settings-embedded .settings-save {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px 6px;
+    padding: 3px 8px 5px;
+  }
+  .settings-embedded .settings-save > span {
+    grid-column: 1 / -1;
+    font-size: 12px;
+    line-height: 15px;
+  }
+  .settings-confirm-shade {
+    padding: 6px;
+  }
+  .settings-confirm {
+    padding: 10px;
+    border-radius: 12px;
+  }
+  .settings-confirm h2 {
+    margin-bottom: 10px;
+    font-size: 16px;
+  }
+  .settings-confirm-actions {
+    gap: 6px;
+  }
+  .settings-confirm-actions button,
+  .settings-embedded .settings-save button {
+    flex: 1 1 auto;
+    min-height: 32px;
+    padding: 4px;
+    font-size: 12px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+@media (max-width: 260px) {
+  .settings-embedded .settings-save button:not(:disabled) svg {
+    display: none;
+  }
+}
+@media (max-width: 195px) {
+  .settings-embedded .settings-top .brand__name {
+    display: none;
+  }
+}
+@media (max-height: 135px), (max-width: 195px) {
+  .settings-embedded {
+    grid-template-rows: auto auto auto;
+    align-content: start;
+    overflow-y: auto;
+  }
+  .settings-embedded .settings-content {
+    height: auto;
+    overflow: visible;
   }
 }

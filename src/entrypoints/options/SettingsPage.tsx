@@ -1,15 +1,16 @@
 import { t as uiText } from '../../shared/i18n';
 import { messageText } from '../../shared/i18n/legacy-message';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Brand } from '../../components/Brand';
 import { Button } from '../../components/Button';
 import { CustomSelect } from '../../components/CustomSelect';
 import { InlineNotice, LoadingView } from '../../components/StateView';
 import { Toggle } from '../../components/Toggle';
-import { useAppSettings, sendUiRequest } from '../../hooks/useExtensionApi';
+import { useAppSettings, sendUiRequest, type InitialSettingsView } from '../../hooks/useExtensionApi';
+import type { SettingsOrderView } from '../../modules/storage/settings-order';
 import { useTheme } from '../../hooks/useTheme';
 import { DEFAULT_SETTINGS } from '../../shared/constants';
-import type { AppSettings } from '../../shared/types';
+import type { AppSettings, ThemeMode } from '../../shared/types';
 import { FULL_MEDIA_ACCESS_PERMISSIONS } from '../../modules/permissions';
 import { YOUTUBE_SOURCE_PERMISSIONS } from '../../modules/youtube/source-permissions';
 import {
@@ -20,21 +21,65 @@ import {
 import './settings.css';
 import { normalizeLanguage, previewLanguage, t } from '../../shared/i18n';
 
+function noticeHeight(scroll: HTMLElement) {
+  return scroll.querySelector('.settings-fields > .inline-notice')?.getBoundingClientRect().height ?? 0;
+}
+
 export function App({
   embedded = false,
   onClose = () => window.close(),
-}: { embedded?: boolean; onClose?: () => void } = {}) {
-  const { settings, loading, saving, error, saveSettings } = useAppSettings();
-  const [draft, setDraft] = useState(settings);
-  const base = useRef(settings);
+  initialAppearance,
+  readInitialView,
+}: {
+  embedded?: boolean;
+  onClose?: () => void;
+  initialAppearance?: Promise<ThemeMode>;
+  readInitialView?: InitialSettingsView;
+} = {}) {
+  const {
+    settings,
+    appearanceReady,
+    loading,
+    saving,
+    error,
+    saveSettingsWithReceipt,
+    settingsRecovery,
+    confirmSettingsImport,
+  } = useAppSettings(initialAppearance, readInitialView);
+  const [edit, setEdit] = useState<{ base: AppSettings; draft: AppSettings }>();
+  const draft = edit?.draft ?? settings;
+  const dirty = edit !== undefined;
   const submitting = useRef(false);
   const [committing, setCommitting] = useState(false);
-  const [dirty, setDirty] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
   const cancelFocus = useRef<HTMLButtonElement>(null);
+  const headerRef = useRef<HTMLElement>(null);
+  const footerRef = useRef<HTMLElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
   const drag = useRef<{ x: number; y: number } | undefined>(undefined);
-  const [notice, setNotice] = useState<{ text: string; tone: 'success' | 'error' }>();
+  const [notice, setNoticeState] = useState<{ text: string; tone: 'success' | 'error' }>();
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const noticeAnchor = useRef<{ scroll: HTMLElement; top: number; height: number } | undefined>(undefined);
+  const setNotice = (next: typeof notice) => {
+    // Measure at settlement, after any user scrolling during an async save.
+    // Ordinary edits with no banner should not require a layout read.
+    const scroll = scrollRef.current;
+    if (scroll && (next || notice)) {
+      const top = scroll.scrollTop;
+      noticeAnchor.current = top > 0 ? { scroll, top, height: noticeHeight(scroll) } : undefined;
+    }
+    setNoticeState(next);
+  };
+  useLayoutEffect(() => {
+    const anchor = noticeAnchor.current;
+    noticeAnchor.current = undefined;
+    if (!anchor || anchor.scroll !== scrollRef.current) return;
+    const height = noticeHeight(anchor.scroll);
+    // Account only for the banner. Let the browser clamp at the new bottom
+    // when the footer disappears and the reading area expands.
+    if (height !== anchor.height)
+      anchor.scroll.scrollTop = Math.max(0, anchor.top + height - anchor.height);
+  }, [notice]);
   const [validation, setValidation] = useState<Record<string, string>>({});
   const [permissions, setPermissions] = useState<{
     summary: string;
@@ -42,6 +87,7 @@ export function App({
     youtube: boolean;
   }>();
   const [permissionError, setPermissionError] = useState(false);
+  const permissionRefresh = useRef<(() => Promise<void>) | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [manage, setManage] = useState(location.hash === '#permissions');
   useEffect(() => {
@@ -51,17 +97,12 @@ export function App({
     window.addEventListener('hashchange', follow);
     return () => window.removeEventListener('hashchange', follow);
   }, []);
-  useTheme(dirty ? draft.themeMode : settings.themeMode);
+  const themeMode = draft.themeMode;
+  useTheme(themeMode, initialAppearance ? appearanceReady && 'reveal' : true);
   useEffect(() => {
     previewLanguage(dirty ? normalizeLanguage(draft.uiLanguage) : undefined);
     return () => previewLanguage(undefined);
   }, [dirty, draft.uiLanguage]);
-  useEffect(() => {
-    if (!loading && !dirty) {
-      setDraft(settings);
-      base.current = settings;
-    }
-  }, [loading, dirty, settings]);
   useEffect(() => {
     if (!dirty || embedded) return;
     const leave = (event: BeforeUnloadEvent) => {
@@ -72,35 +113,72 @@ export function App({
     return () => window.removeEventListener('beforeunload', leave);
   }, [dirty, embedded]);
   const refreshPermissions = useCallback(async () => {
-    try {
-      const [all, full, youtube] = await Promise.all([
-        chrome.permissions.getAll(),
-        chrome.permissions.contains(FULL_MEDIA_ACCESS_PERMISSIONS),
-        chrome.permissions.contains(YOUTUBE_SOURCE_PERMISSIONS),
-      ]);
-      setPermissions({ summary: permissionSummary(all.origins ?? []), full, youtube });
-      setPermissionError(false);
-    } catch {
-      setPermissionError(true);
-    }
+    await permissionRefresh.current?.();
   }, []);
   useEffect(() => {
+    let active = true;
+    let revision = 0;
+    let running: Promise<void> | undefined;
     const refresh = () => {
-      void refreshPermissions();
+      if (!active) return Promise.resolve();
+      revision++;
+      if (!running) {
+        running = (async () => {
+          try {
+            let observed: number;
+            do {
+              observed = revision;
+              // Native permission reads cannot be aborted. Wait for the whole batch
+              // even on failure; events meanwhile request just one fresh observation.
+              const [all, full, youtube] = await Promise.allSettled([
+                Promise.resolve().then(() => chrome.permissions.getAll()),
+                Promise.resolve().then(() =>
+                  chrome.permissions.contains(FULL_MEDIA_ACCESS_PERMISSIONS),
+                ),
+                Promise.resolve().then(() =>
+                  chrome.permissions.contains(YOUTUBE_SOURCE_PERMISSIONS),
+                ),
+              ]);
+              if (!active) return;
+              if (observed !== revision) continue;
+              if (
+                all.status === 'fulfilled' &&
+                full.status === 'fulfilled' &&
+                youtube.status === 'fulfilled'
+              ) {
+                setPermissions({
+                  summary: permissionSummary(all.value.origins ?? []),
+                  full: full.value,
+                  youtube: youtube.value,
+                });
+                setPermissionError(false);
+              } else {
+                setPermissionError(true);
+              }
+            } while (active && observed !== revision);
+          } finally {
+            running = undefined;
+          }
+        })();
+      }
+      return running;
     };
-    refresh();
+    permissionRefresh.current = refresh;
     chrome.permissions.onAdded.addListener(refresh);
     chrome.permissions.onRemoved.addListener(refresh);
     window.addEventListener('focus', refresh);
+    void refresh();
     return () => {
+      active = false;
+      if (permissionRefresh.current === refresh) permissionRefresh.current = undefined;
       chrome.permissions.onAdded.removeListener(refresh);
       chrome.permissions.onRemoved.removeListener(refresh);
       window.removeEventListener('focus', refresh);
     };
   }, [refreshPermissions]);
   const update = (next: AppSettings) => {
-    setDraft(next);
-    setDirty(JSON.stringify(next) !== JSON.stringify(base.current));
+    const base = edit?.base ?? settings;
+    setEdit(JSON.stringify(next) === JSON.stringify(base) ? undefined : { base, draft: next });
     setNotice(undefined);
     setValidation({});
   };
@@ -108,16 +186,28 @@ export function App({
     update({ ...draft, playback: { ...draft.playback, ...patch } });
   const download = (patch: Partial<AppSettings['download']>) =>
     update({ ...draft, download: { ...draft.download, ...patch } });
+  const restoreFooterFocus = (wasFocused = false) => {
+    // Removing the footer must not strand keyboard focus on a detached button.
+    // Do not steal focus from another control while an asynchronous save runs.
+    if (
+      footerRef.current?.contains(document.activeElement) ||
+      (wasFocused && document.activeElement === document.body)
+    ) {
+      // In very small embedded views the whole pane can scroll, including
+      // the title bar. Let the browser reveal the newly focused close button.
+      headerRef.current?.querySelector('button')?.focus({ preventScroll: !embedded });
+    }
+  };
   const cancel = () => {
-    setDraft(settings);
-    base.current = settings;
-    setDirty(false);
+    restoreFooterFocus();
+    setEdit(undefined);
     setValidation({});
     setNotice(undefined);
   };
   const save = async () => {
-    if (submitting.current) return;
-    const problems = settingsValidation(draft);
+    if (!edit || submitting.current) return;
+    const footerWasFocused = footerRef.current?.contains(document.activeElement);
+    const problems = settingsValidation(edit.draft);
     setValidation(problems);
     if (Object.keys(problems).length) {
       setNotice({
@@ -131,14 +221,21 @@ export function App({
     try {
       submitting.current = true;
       setCommitting(true);
-      const current = await sendUiRequest<AppSettings>({ type: 'GET_SETTINGS' });
-      const next = mergeSettingsDraft(base.current, draft, current);
-      await saveSettings(next, current);
-      setDirty(false);
+      const view = await sendUiRequest<SettingsOrderView>({ type: 'GET_SETTINGS_V2' });
+      if (view.status !== 'ready') throw new Error(view.reason);
+      const current = view.receipt.settings;
+      const next = mergeSettingsDraft(edit.base, edit.draft, current);
+      const result = await saveSettingsWithReceipt(next, current);
+      restoreFooterFocus(footerWasFocused);
+      setEdit(undefined);
       setNotice({
         tone: 'success',
         get text() {
-          return uiText('E0385');
+          return result.status === 'receipt-pending'
+            ? uiText('settings.receiptPending')
+            : result.notificationPending
+              ? uiText('settings.notificationsPending')
+              : uiText('E0385');
         },
       });
       return true;
@@ -163,11 +260,18 @@ export function App({
   };
   const dismissConfirm = () => {
     setConfirmClose(false);
-    previousFocus.current?.focus({ preventScroll: true });
   };
   useEffect(() => {
-    if (confirmClose) cancelFocus.current?.focus({ preventScroll: true });
-  }, [confirmClose]);
+    // The fixed confirmation layer owns its own scroll area.
+    if (confirmClose) cancelFocus.current?.focus();
+    else {
+      // React must remove inert before the previously focused control can be focused.
+      if (previousFocus.current?.isConnected) {
+        previousFocus.current.focus({ preventScroll: !embedded });
+      }
+      previousFocus.current = null;
+    }
+  }, [confirmClose, embedded]);
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
@@ -268,6 +372,7 @@ export function App({
       </div>
     </div>
   );
+  if (initialAppearance && !appearanceReady) return null;
   if (loading)
     return (
       <main className="settings-page">
@@ -275,8 +380,11 @@ export function App({
       </main>
     );
   return (
-    <main className={`settings-page${embedded ? ' settings-embedded' : ''}`}>
+    <main
+      className={`settings-page${embedded ? ' settings-embedded' : ''}${dirty ? ' settings-dirty' : ''}`}
+    >
       <header
+        ref={headerRef}
         className="settings-top"
         inert={confirmClose}
         onPointerDown={(event) => {
@@ -310,7 +418,7 @@ export function App({
           ×
         </Button>
       </header>
-      <div className={embedded ? 'settings-content settings-scroll' : undefined}>
+      <div ref={embedded ? scrollRef : undefined} className={embedded ? 'settings-content settings-scroll' : undefined}>
         <fieldset
           className={embedded ? 'settings-fields' : 'settings-content'}
           inert={confirmClose}
@@ -325,6 +433,41 @@ export function App({
               {error ?? notice!.text}
             </InlineNotice>
           ) : null}
+          {settingsRecovery?.candidate && (
+            <section aria-label={uiText('settings.importLabel')}>
+              <p>{uiText('settings.importHint')}</p>
+              {([false, true] as const).map((saveAs) => (
+                <Button
+                  key={String(saveAs)}
+                  disabled={saving || committing}
+                  onClick={() => {
+                    void confirmSettingsImport(saveAs)
+                      .then((result) => {
+                        setNotice({
+                          tone: 'success',
+                          get text() {
+                            return result.status === 'receipt-pending'
+                              ? uiText('settings.importPending')
+                              : uiText('settings.imported');
+                          },
+                        });
+                      })
+                      .catch((reason) =>
+                        setNotice({
+                          tone: 'error',
+                          text:
+                            reason instanceof Error
+                              ? reason.message
+                              : uiText('settings.importFailed'),
+                        }),
+                      );
+                  }}
+                >
+                  {saveAs ? uiText('settings.importAsk') : uiText('settings.importDefault')}
+                </Button>
+              ))}
+            </section>
+          )}
           <section aria-labelledby="playback-heading">
             <h2 id="playback-heading">{uiText('E0401')}</h2>
             <div className="settings-panel">
@@ -586,13 +729,8 @@ export function App({
           <p className="settings-copyright">Copyright © 2026 IKITheFox</p>
         </fieldset>
       </div>
-      {(embedded || dirty) && (
-        <footer
-          className="settings-save"
-          inert={confirmClose || !dirty}
-          aria-hidden={!dirty}
-          style={!dirty ? { visibility: 'hidden' } : undefined}
-        >
+      {dirty && (
+        <footer ref={footerRef} className="settings-save" inert={confirmClose}>
           <span>{uiText('E0449')}</span>
           <Button disabled={saving || committing} onClick={cancel}>
             {' '}

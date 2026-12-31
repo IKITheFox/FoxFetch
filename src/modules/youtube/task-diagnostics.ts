@@ -58,7 +58,13 @@ export function formatYouTubeTaskDiagnostics(snapshot: YouTubeTaskSnapshot): str
   };
   return [
     uiText('E1665'),
-    ...(snapshot.formatAttempts ?? []).slice(0, 3).filter(a => /^[A-Z_0-9]{1,80}$/.test(a.error)).map((a,i)=>`${uiText('download.attempt',{current:i+1,total:snapshot.formatTotal ?? 3})}: ${a.error}`),
+    ...(snapshot.formatAttempts ?? [])
+      .slice(0, 3)
+      .filter((a) => /^[A-Z_0-9]{1,80}$/.test(a.error))
+      .map(
+        (a, i) =>
+          `${uiText('download.attempt', { current: i + 1, total: number(snapshot.formatTotal ?? 3) })}: ${a.error}`,
+      ),
     ...(snapshot.bufferPeaks
       ? [
           uiText('download.bufferPeaks', {
@@ -70,7 +76,9 @@ export function formatYouTubeTaskDiagnostics(snapshot: YouTubeTaskSnapshot): str
       : []),
     uiText('E1666', { p1: safeId }),
     uiText('E1667', { p1: videoId }),
-    uiText('E1668', { p1: states[snapshot.state] ?? uiText('E0624') }),
+    uiText('E1668', {
+      p1: Object.hasOwn(states, snapshot.state) ? states[snapshot.state] : uiText('E0624'),
+    }),
     ...(snapshot.preparationStage &&
     Object.hasOwn(youtubePreparationStages, snapshot.preparationStage)
       ? [uiText('E1669', { p1: youtubePreparationStages[snapshot.preparationStage] })]
@@ -102,8 +110,8 @@ export function formatYouTubeTaskDiagnostics(snapshot: YouTubeTaskSnapshot): str
       : []),
     ...snapshot.files.slice(0, 2).map((file) =>
       uiText('E1679', {
-        p1: kinds[file.kind] ?? uiText('E1680'),
-        p2: fileStates[file.state] ?? uiText('E0624'),
+        p1: Object.hasOwn(kinds, file.kind) ? kinds[file.kind] : uiText('E1680'),
+        p2: Object.hasOwn(fileStates, file.state) ? fileStates[file.state] : uiText('E0624'),
         p3: number(file.savedBytes),
         p4: number(file.size),
       }),

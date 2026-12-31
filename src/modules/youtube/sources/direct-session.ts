@@ -1,5 +1,6 @@
 import type { YouTubeCandidate } from '../inspection';
 import type { YouTubeSelectionPlan } from '../selection';
+import { awaitYouTubeIdentityCheck } from './identity-check';
 
 /** Private and short-lived. Never persist or attach to a public task snapshot. */
 export interface YouTubeDirectSession {
@@ -168,19 +169,25 @@ export async function resolveYouTubeDirectSession(
     ) => Promise<chrome.scripting.InjectionResult<YouTubeDirectSessionResult>[]>;
   },
 ): Promise<YouTubeDirectSession> {
-  options.signal.throwIfAborted();
-  if (!Number.isSafeInteger(owner.tabId) || owner.tabId < 0 || !owner.documentId)
-    throw new Error('PAGE_IDENTITY_CHANGED');
-  if (plan.video.composition !== 'muxed' || plan.video.source !== 'direct-candidate')
-    throw new Error('SOURCE_NOT_ALLOWED');
-  await options.assertCurrent();
-  options.signal.throwIfAborted();
+  // Keep one admitted identity and cancellation owner for the whole read.
+  // In particular, cleanup must remove from the signal that registered it.
+  const { tabId, documentId } = owner;
+  const { signal, assertCurrent } = options;
   const execute = options.execute ?? ((injection) => chrome.scripting.executeScript(injection));
+  const videoId = plan.videoId;
+  const selected = { ...plan.video };
+  signal.throwIfAborted();
+  if (!Number.isSafeInteger(tabId) || tabId < 0 || !documentId)
+    throw new Error('PAGE_IDENTITY_CHANGED');
+  if (selected.composition !== 'muxed' || selected.source !== 'direct-candidate')
+    throw new Error('SOURCE_NOT_ALLOWED');
+  await awaitYouTubeIdentityCheck(signal, assertCurrent);
+  signal.throwIfAborted();
   const results = await new Promise<chrome.scripting.InjectionResult<YouTubeDirectSessionResult>[]>(
     (resolve, reject) => {
       const cleanup = () => {
         clearTimeout(timer);
-        options.signal.removeEventListener('abort', abort);
+        signal.removeEventListener('abort', abort);
       };
       const abort = () => {
         cleanup();
@@ -190,15 +197,15 @@ export async function resolveYouTubeDirectSession(
         cleanup();
         reject(new Error('SOURCE_READ_TIMEOUT'));
       }, 5000);
-      options.signal.addEventListener('abort', abort, { once: true });
+      signal.addEventListener('abort', abort, { once: true });
       Promise.resolve()
         .then(() => {
-          options.signal.throwIfAborted();
+          signal.throwIfAborted();
           return execute({
-            target: { tabId: owner.tabId, documentIds: [owner.documentId] },
+            target: { tabId, documentIds: [documentId] },
             world: 'MAIN',
             func: extractYouTubeDirectSession,
-            args: [plan.videoId, { ...plan.video }],
+            args: [videoId, selected],
           });
         })
         .then(
@@ -208,19 +215,15 @@ export async function resolveYouTubeDirectSession(
           },
           () => {
             cleanup();
-            reject(new Error(options.signal.aborted ? 'DOWNLOAD_CANCELED' : 'SOURCE_READ_FAILED'));
+            reject(new Error(signal.aborted ? 'DOWNLOAD_CANCELED' : 'SOURCE_READ_FAILED'));
           },
         );
     },
   );
-  options.signal.throwIfAborted();
-  await options.assertCurrent();
-  options.signal.throwIfAborted();
-  if (
-    results.length !== 1 ||
-    results[0]?.frameId !== 0 ||
-    results[0].documentId !== owner.documentId
-  )
+  signal.throwIfAborted();
+  await awaitYouTubeIdentityCheck(signal, assertCurrent);
+  signal.throwIfAborted();
+  if (results.length !== 1 || results[0]?.frameId !== 0 || results[0].documentId !== documentId)
     throw new Error('PAGE_IDENTITY_CHANGED');
   const result = results[0].result;
   if (!result?.ok)
@@ -236,8 +239,8 @@ export async function resolveYouTubeDirectSession(
         : 'SOURCE_UNAVAILABLE',
     );
   if (
-    result.session.videoId !== plan.videoId ||
-    result.session.candidateId !== plan.video.id ||
+    result.session.videoId !== videoId ||
+    result.session.candidateId !== selected.id ||
     result.session.kind !== 'direct-file'
   )
     throw new Error('SELECTION_CHANGED');

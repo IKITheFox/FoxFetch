@@ -12,20 +12,18 @@ Web media discovery, playback controls, and downloads for Chrome, with YouTube a
 
 English | [简体中文](README.zh-CN.md)
 
-[Install from Chrome Web Store](https://chromewebstore.google.com/detail/mlmnnlljhfaegjijgmmndobijombnkil?utm_source=item-share-cb) · [Download v1.0.2 Beta ZIP](https://github.com/IKITheFox/FoxFetch/releases/tag/v1.0.2-Beta) · [Report an issue](https://github.com/IKITheFox/FoxFetch/issues/new/choose) · [Changelog](CHANGELOG.md)
+[Install from Chrome Web Store](https://chromewebstore.google.com/detail/mlmnnlljhfaegjijgmmndobijombnkil?utm_source=item-share-cb) · [Download v1.0.3 Beta ZIP](https://github.com/IKITheFox/FoxFetch/releases/tag/v1.0.3-Beta) · [Report an issue](https://github.com/IKITheFox/FoxFetch/issues/new/choose) · [Changelog](CHANGELOG.md)
 
 FoxFetch is a Manifest V3 extension that combines a media resource sidebar with a floating playback controller. It detects video, audio, and image resources on supported pages and saves content you own or have permission to download.
 
-**Status:** The GitHub release is v1.0.2 Beta, marked Latest. Install through the Chrome Web Store or manually using the GitHub ZIP. Check the store listing for its available version. The Beta version name is retained; Latest does not imply completed real-site acceptance testing.
+**Status** — GitHub pre-release v1.0.3 Beta. Check the Chrome Web Store for the version available there.
 
-## What's new in v1.0.2 Beta
+## What's new in v1.0.3 Beta
 
-- Keep large inline image bodies out of session resource lists and download history, leaving room for media detection and download state.
-- Generate thumbnails and retrieve original inline images on demand through page-bound references. Refresh or rescan the source page if an image is no longer available.
-- Migrate legacy inline image records and add session-storage capacity protection.
-- Include settings floating-window layout fixes for constrained viewports. The blank footer remaining after Save/Cancel is a known follow-up issue, not fixed in this version.
+- Fix a default-save task that could stay in verification when Chrome finished the download early and session storage failed.
+- Improve Bilibili episode detection across tabs and release tab data on close.
 
-Validation: 1,900 unit tests and four isolated browser tests passed, along with type checking and the production build. Real logged-in downloads and merged-output acceptance on the affected installation remain outstanding. See the [changelog](CHANGELOG.md) for details and limitations.
+The Bilibili audit verified a signed-in download and playback of an H.264/AAC file, including three seeks. The HEVC-specific check remained unmet. Settings first-open latency and idle heap growth remain open. This release excludes subsequent YouTube development changes. The versioned package passed type checking, production build and ZIP verification. Live playback was checked on the audited build before the version bump.
 
 ## Features
 
@@ -49,7 +47,7 @@ Requires **Chrome 120 or later**. Use an up-to-date Chrome release. Other Chromi
 
 ### Option 1: Drag and drop the ZIP
 
-1. Open the [v1.0.2 Beta release](https://github.com/IKITheFox/FoxFetch/releases/tag/v1.0.2-Beta) and download **`FoxFetch-v1.0.2-Beta-chrome.zip`**. The release also includes installation notes and `SHA256SUMS.txt` for integrity checking.
+1. Open the [v1.0.3 Beta release](https://github.com/IKITheFox/FoxFetch/releases/tag/v1.0.3-Beta) and download **`FoxFetch-v1.0.3-Beta-chrome.zip`**. The release also includes installation notes and `SHA256SUMS.txt` for integrity checking.
 2. Open `chrome://extensions/` and enable **Developer mode**.
 3. Drag the ZIP from your file manager onto the extensions page. Chrome extracts the package automatically; no manual extraction is required.
 4. Wait for FoxFetch to appear in the extension list, then pin it to the toolbar and refresh the media page.

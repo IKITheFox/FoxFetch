@@ -34,7 +34,11 @@ export function readYouTubeDraft(value: unknown): YouTubeSelectionDraft | null {
   )
     return null;
   return {
-    ...(draft.preference === 'compatibility' || draft.preference === 'quality' || draft.preference === 'size' ? { preference: draft.preference } : {}),
+    ...(draft.preference === 'compatibility' ||
+    draft.preference === 'quality' ||
+    draft.preference === 'size'
+      ? { preference: draft.preference }
+      : {}),
     videoId: draft.videoId,
     quality: draft.quality,
     codec: draft.codec,
@@ -53,6 +57,8 @@ export function readYouTubeDraft(value: unknown): YouTubeSelectionDraft | null {
  */
 export class YouTubeSelectionPreferences {
   private queue: Promise<unknown> = Promise.resolve();
+  private operations = 0;
+  private retainedBytesEstimate = 0;
   constructor(
     private readonly storage: {
       read: () => Promise<unknown>;
@@ -61,12 +67,28 @@ export class YouTubeSelectionPreferences {
   ) {}
 
   access(tabId: number, videoId: string, value?: unknown): Promise<YouTubeSelectionDraft | null> {
-    const action = this.queue.then(async () => {
+    // Own the public scalar draft at call time, not after earlier storage work.
+    // Keep validation failures asynchronous without enqueueing invalid requests.
+    let incoming: YouTubeSelectionDraft | undefined | null;
+    let bytes: number;
+    try {
       if (!Number.isSafeInteger(tabId) || tabId < 0 || !/^[\w-]{11}$/u.test(videoId))
         throw new Error('SELECTION_SCOPE_INVALID');
-      const incoming = value === undefined ? undefined : readYouTubeDraft(value);
+      incoming = value === undefined ? undefined : readYouTubeDraft(value);
       if (value !== undefined && (!incoming || incoming.videoId !== videoId))
         throw new Error('SELECTION_DRAFT_INVALID');
+      bytes = JSON.stringify([tabId, videoId, incoming ?? null]).length * 2;
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    // Count active work too: a stalled storage call must not hide an unbounded
+    // chain. This is a public scalar JSON/UTF-16 estimate, not heap or Chrome
+    // quota accounting. No task command/media body is admitted to this queue.
+    if (this.operations >= 128 || this.retainedBytesEstimate + bytes > 512 * 1024)
+      return Promise.reject(new Error('SELECTION_QUEUE_BUSY'));
+    this.operations++;
+    this.retainedBytesEstimate += bytes;
+    const action = this.queue.then(async () => {
       const raw = await this.storage.read();
       const entries: Array<{ tabId: number; draft: YouTubeSelectionDraft }> = [];
       if (Array.isArray(raw))
@@ -84,7 +106,11 @@ export class YouTubeSelectionPreferences {
       await this.storage.write(kept.slice(-64));
       return incoming;
     });
-    this.queue = action.catch(() => undefined);
-    return action;
+    const settled = action.finally(() => {
+      this.operations--;
+      this.retainedBytesEstimate -= bytes;
+    });
+    this.queue = settled.catch(() => undefined);
+    return settled;
   }
 }

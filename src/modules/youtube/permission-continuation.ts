@@ -5,6 +5,7 @@ import {
   type SessionStorageArea,
 } from '../permissions/pending-intents';
 import type { YouTubeTaskOwner, YouTubeTaskRequest, YouTubeTaskSnapshot } from './background-task';
+import { assertYouTubeTaskOwnerReady } from './background-task';
 import { YOUTUBE_SOURCE_PERMISSIONS } from './source-permissions';
 
 type Intent = PermissionIntent<YouTubeTaskRequest>;
@@ -50,6 +51,7 @@ export class YouTubePermissionContinuation {
   }
 
   async stage(request: YouTubeTaskRequest): Promise<string> {
+    assertYouTubeTaskOwnerReady(request.owner);
     const action = structuredClone(request);
     return this.serialize(action.jobId, async () => {
       await this.dependencies.assertCurrent(action.owner);

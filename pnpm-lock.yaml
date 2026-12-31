@@ -5,7 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 patchedDependencies:
-  googlevideo@4.1.1: 8cdc3d8d304ed2435a2d27805e2c36956bc8ed8eadf5420f1f36db07bf93359a
+  googlevideo@4.1.1: 3afccdac272113533f6110a7a093c68059848299f1d688f05942bff55a03e8e1
 
 importers:
 
@@ -16,7 +16,7 @@ importers:
         version: 1.55.4(mediabunny@1.55.4)
       googlevideo:
         specifier: 4.1.1
-        version: 4.1.1(patch_hash=8cdc3d8d304ed2435a2d27805e2c36956bc8ed8eadf5420f1f36db07bf93359a)
+        version: 4.1.1(patch_hash=3afccdac272113533f6110a7a093c68059848299f1d688f05942bff55a03e8e1)
       idb:
         specifier: 8.0.3
         version: 8.0.3
@@ -2899,7 +2899,7 @@ snapshots:
     dependencies:
       is-glob: 4.0.3
 
-  googlevideo@4.1.1(patch_hash=8cdc3d8d304ed2435a2d27805e2c36956bc8ed8eadf5420f1f36db07bf93359a):
+  googlevideo@4.1.1(patch_hash=3afccdac272113533f6110a7a093c68059848299f1d688f05942bff55a03e8e1):
     dependencies:
       '@bufbuild/protobuf': 2.14.1
 

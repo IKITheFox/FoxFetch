@@ -108,19 +108,45 @@ function installSelectionGuard(scope: Document | ShadowRoot): () => void {
     event.preventDefault();
     event.stopImmediatePropagation();
   };
-  scope.addEventListener('pointerdown', down as EventListener, true);
-  scope.addEventListener('pointermove', move as EventListener, true);
-  scope.addEventListener('pointerup', move as EventListener, true);
-  scope.addEventListener('pointercancel', reset, true);
-  scope.addEventListener('click', click as EventListener, true);
-  doc.defaultView?.addEventListener('blur', reset);
-  return () => {
+  const releases: Array<() => void> = [];
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
     reset();
-    scope.removeEventListener('pointerdown', down as EventListener, true);
-    scope.removeEventListener('pointermove', move as EventListener, true);
-    scope.removeEventListener('pointerup', move as EventListener, true);
-    scope.removeEventListener('pointercancel', reset, true);
-    scope.removeEventListener('click', click as EventListener, true);
-    doc.defaultView?.removeEventListener('blur', reset);
+    const errors: unknown[] = [];
+    for (const release of releases.splice(0)) {
+      try {
+        release();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, 'Selection guard cleanup failed');
   };
+  const listen = (target: EventTarget, type: string, listener: EventListener, capture = false) => {
+    // Register the inverse first: a wrapper may add successfully then throw.
+    // Removing a not-yet-added matching listener is a native no-op.
+    releases.push(() => target.removeEventListener(type, listener, capture));
+    target.addEventListener(type, listener, capture);
+  };
+  try {
+    listen(scope, 'pointerdown', down as EventListener, true);
+    listen(scope, 'pointermove', move as EventListener, true);
+    listen(scope, 'pointerup', move as EventListener, true);
+    listen(scope, 'pointercancel', reset, true);
+    listen(scope, 'click', click as EventListener, true);
+    if (doc.defaultView) listen(doc.defaultView, 'blur', reset);
+  } catch (error) {
+    try {
+      dispose();
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], 'Selection guard initialization failed', {
+        cause: cleanupError,
+      });
+    }
+    throw error;
+  }
+  return dispose;
 }

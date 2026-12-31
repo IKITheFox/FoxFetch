@@ -24,13 +24,16 @@ export function SegmentedTrack<T extends string>({
   className = '',
 }: SegmentedTrackProps<T>) {
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const selectedIndex = Math.max(
-    0,
-    options.findIndex((option) => option.value === value),
-  );
+  const selectedIndex = options.findIndex((option) => option.value === value);
+  // Preserve the controlled selection, but never strand keyboard users when
+  // a live option update removes/disables it. Focusing is not selecting.
+  const entryIndex =
+    selectedIndex >= 0 && !options[selectedIndex]?.disabled
+      ? selectedIndex
+      : options.findIndex((option) => !option.disabled);
   const style = {
     '--segment-count': Math.max(1, options.length),
-    '--segment-index': selectedIndex,
+    '--segment-index': Math.max(0, selectedIndex),
   } as CSSProperties;
 
   const move = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
@@ -61,7 +64,7 @@ export function SegmentedTrack<T extends string>({
       role="tablist"
       aria-label={label}
     >
-      <span className="segmented-track__thumb" aria-hidden="true" />
+      <span className="segmented-track__thumb" aria-hidden="true" hidden={selectedIndex < 0} />
       {options.map((option, index) => {
         const active = option.value === value;
         return (
@@ -73,7 +76,7 @@ export function SegmentedTrack<T extends string>({
             key={option.value}
             role="tab"
             aria-selected={active}
-            tabIndex={active ? 0 : -1}
+            tabIndex={index === entryIndex ? 0 : -1}
             className={active ? 'is-active' : ''}
             disabled={option.disabled}
             onClick={() => onChange(option.value)}

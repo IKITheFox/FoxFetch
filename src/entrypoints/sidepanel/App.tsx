@@ -12,6 +12,7 @@ import { CurrentVideoArtwork } from '../../components/CurrentVideoArtwork';
 import { YouTubeInspectionCard } from '../../components/YouTubeInspectionCard';
 import { Icon } from '../../components/Icon';
 import { MediaCard } from '../../components/MediaCard';
+import { WindowedMediaList } from '../../components/WindowedMediaList';
 import { MediaProductCard } from '../../components/MediaProductCard';
 import { SegmentedTrack } from '../../components/SegmentedTrack';
 import { SourceCapturePanel } from '../../components/SourceCapturePanel';
@@ -27,6 +28,8 @@ import {
 } from '../../hooks/useExtensionApi';
 import { useTheme } from '../../hooks/useTheme';
 import { useStaticTextSelection } from '../../hooks/useStaticTextSelection';
+import { mediaActionContext, useMediaActionScope } from '../../hooks/useMediaActionScope';
+import { useResourceSelection } from '../../hooks/useResourceSelection';
 import { selectCurrentVideoTitle } from '../../modules/media-products/media-artwork';
 import {
   presentMediaProduct,
@@ -42,9 +45,17 @@ import {
 import type { MediaKind, TabMediaState } from '../../shared/types';
 import { formatBytes } from '../../shared/utils';
 import { connectResourceCenterPresence } from './resource-center-presence';
+import { observeCacheRetry } from '../../shared/cache-retry-channel';
+import { CACHE_RESTART_RETRY_MESSAGE } from '../../modules/resolver/cache-restart-intents';
 import { buildResourceCenterMediaInventory } from './resource-center-media';
 
 type Filter = 'all' | MediaKind;
+
+function CacheRetryNotice({ tabId, url }: { tabId: number; url: string }) {
+  const [active, show] = useState(false);
+  useEffect(() => observeCacheRetry(tabId, url, show), [tabId, url]);
+  return active ? <InlineNotice tone="error">{CACHE_RESTART_RETRY_MESSAGE}</InlineNotice> : null;
+}
 
 const filterItems: Array<{
   value: Filter;
@@ -107,13 +118,14 @@ export function App() {
   const downloads = useDownloads();
   const [filter, setFilter] = useState<Filter>('all');
   const [query, setQuery] = useState('');
-  const [selected, setSelected] = useState<Set<string>>(() => new Set());
-  const [batchBusy, setBatchBusy] = useState(false);
-  const [mergeBusy, setMergeBusy] = useState(false);
-  const [captureBusy, setCaptureBusy] = useState(false);
-  const [resolvingAssetId, setResolvingAssetId] = useState<string>();
-  const [downloadingProductId, setDownloadingProductId] = useState<string>();
-  const [notice, setNotice] = useState<string>();
+  const actionContext = mediaActionContext(activeTab, state);
+  const selection = useResourceSelection(actionContext);
+  const { selected, retain: retainSelection } = selection;
+  const actions = useMediaActionScope(actionContext);
+  const mergeBusy = actions.isPending('merge');
+  const captureBusy = actions.isPending('capture');
+  const { notice, setNotice } = actions;
+  const [rawResourcesOpen, setRawResourcesOpen] = useState(false);
   const [selectedQualityByProduct, setSelectedQualityByProduct] = useState<Record<string, string>>(
     {},
   );
@@ -144,6 +156,7 @@ export function App() {
             {
               pageUrl,
               pageTitle,
+              ...(state?.providerIdentity != null && { providerIdentity: state.providerIdentity }),
               ...(primaryVideo ? { anchor: primaryVideo } : {}),
             },
             settings.showAdvancedMedia,
@@ -194,19 +207,29 @@ export function App() {
     });
   }, [assets, filter, query]);
 
-  useEffect(() => {
-    const validIds = new Set(assets.map((asset) => asset.id));
-    setSelected((current) => new Set([...current].filter((id) => validIds.has(id))));
+  const selectable = useMemo(() => {
+    const ids = new Set<string>();
+    for (const asset of assets) if (asset.downloadable) ids.add(asset.id);
+    return ids;
   }, [assets]);
+  const visibleSelectable = useMemo(
+    () => visibleAssets.filter((asset) => asset.downloadable).map((asset) => asset.id),
+    [visibleAssets],
+  );
+  useEffect(() => {
+    retainSelection(selectable);
+  }, [selectable, retainSelection]);
 
-  const selectedAssets = assets.filter((asset) => selected.has(asset.id));
+  // A refresh can revoke eligibility before the selection effect runs.
+  const selectedIds = [...selected].filter((id) => selectable.has(id));
+  const selectedAssets = assets.filter((asset) => asset.downloadable && selected.has(asset.id));
   const selectedVideo = selectedAssets.filter((asset) => asset.kind === 'video');
   const selectedAudio = selectedAssets.filter((asset) => asset.kind === 'audio');
   const canMerge =
     selectedAssets.length === 2 && selectedVideo.length === 1 && selectedAudio.length === 1;
   const selectedBytes = selectedAssets.reduce((sum, asset) => sum + (asset.size ?? 0), 0);
   const allVisibleSelected =
-    visibleAssets.length > 0 && visibleAssets.every((asset) => selected.has(asset.id));
+    visibleSelectable.length > 0 && visibleSelectable.every((id) => selected.has(id));
   const primaryItemCount = Number(!!identified) + products.length + assets.length;
   const recentTasks = downloads
     .filter((item) => item.state === 'queued' || item.state === 'downloading')
@@ -257,28 +280,35 @@ export function App() {
   }, [products, scanning, state?.status]);
 
   const toggleAll = (checked: boolean) => {
-    setSelected((current) => {
-      const next = new Set(current);
-      for (const asset of visibleAssets) {
-        if (checked) next.add(asset.id);
-        else next.delete(asset.id);
-      }
-      return next;
-    });
+    selection.select(visibleSelectable, checked);
   };
 
   const startDownload = async (ids: string[]) => {
-    if (ids.length === 0) return;
-    setBatchBusy(true);
+    const action = actions.begin(ids.map((id) => `asset:${id}`));
+    if (!action) return;
+    const completeSelection = selection.snapshot(ids);
     setNotice(undefined);
     try {
-      await download(ids);
-      setNotice(ids.length === 1 ? uiText('E0462') : uiText('E0490', { p1: ids.length }));
-      setSelected(new Set());
+      const records = await download(ids);
+      if (action.isCurrent()) {
+        const requested = new Set(ids);
+        const succeeded = [
+          ...new Set(
+            records
+              .filter((record) => record.state !== 'interrupted' && requested.has(record.assetId))
+              .map((record) => record.assetId),
+          ),
+        ];
+        if (succeeded.length)
+          setNotice(
+            succeeded.length === 1 ? uiText('E0462') : uiText('E0490', { p1: succeeded.length }),
+          );
+        completeSelection(succeeded);
+      }
     } catch {
       // Hook exposes the detailed error.
     } finally {
-      setBatchBusy(false);
+      action.finish();
     }
   };
 
@@ -295,7 +325,8 @@ export function App() {
       return;
     }
 
-    setDownloadingProductId(product.id);
+    const action = actions.begin([`product:${product.id}`]);
+    if (!action) return;
     setNotice(undefined);
     try {
       const result = await downloadMediaProduct(
@@ -306,19 +337,20 @@ export function App() {
         selection.qualityId,
         selection.videoTrackId,
       );
-      setNotice(
-        result.mode === 'merge'
-          ? uiText('E0491')
-          : mode === 'audio'
-            ? uiText('E0465')
-            : mode === 'video'
-              ? uiText('E0466')
-              : uiText('E0467'),
-      );
+      if (action.isCurrent())
+        setNotice(
+          result.mode === 'merge'
+            ? uiText('E0491')
+            : mode === 'audio'
+              ? uiText('E0465')
+              : mode === 'video'
+                ? uiText('E0466')
+                : uiText('E0467'),
+        );
     } catch {
       // Hook exposes the detailed error.
     } finally {
-      setDownloadingProductId(undefined);
+      action.finish();
     }
   };
 
@@ -326,7 +358,10 @@ export function App() {
     const video = selectedVideo[0];
     const audio = selectedAudio[0];
     if (!video || !audio) return;
-    setMergeBusy(true);
+    const action = actions.begin(['merge']);
+    if (!action) return;
+    const ids = [video.id, audio.id];
+    const completeSelection = selection.snapshot(ids);
     setNotice(undefined);
     try {
       const tabId = activeTab?.tabId;
@@ -342,72 +377,79 @@ export function App() {
         expectedPageUrl: state.pageUrl,
         expectedMediaEpoch: state.mediaEpoch ?? 0,
       });
-      setSelected(new Set());
-      setNotice(uiText('E0493'));
+      if (action.isCurrent()) {
+        completeSelection(ids);
+        setNotice(uiText('E0493'));
+      }
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : uiText('E0494'));
+      if (action.isCurrent()) setError(reason instanceof Error ? reason.message : uiText('E0494'));
     } finally {
-      setMergeBusy(false);
+      action.finish();
     }
   };
 
   const beginSourceCapture = async (blobAssetId: string) => {
-    setCaptureBusy(true);
-    setResolvingAssetId(blobAssetId);
+    const action = actions.begin(['capture', `resolve:${blobAssetId}`]);
+    if (!action) return;
     setNotice(undefined);
     try {
       const result = await startSourceCapture(blobAssetId);
-      setNotice(result.capture.status === 'resolved' ? uiText('E0495') : uiText('E0496'));
+      if (action.isCurrent())
+        setNotice(result.capture.status === 'resolved' ? uiText('E0495') : uiText('E0496'));
     } catch {
       // Hook exposes the detailed error.
     } finally {
-      setCaptureBusy(false);
-      setResolvingAssetId(undefined);
+      action.finish();
     }
   };
 
   const reloadCapture = async () => {
     const capture = state?.sourceCapture;
     if (!capture) return;
-    setCaptureBusy(true);
+    const action = actions.begin(['capture']);
+    if (!action) return;
     setNotice(undefined);
     try {
       await reloadSourceCapture(capture.id);
-      setNotice(uiText('E0497'));
+      if (action.isCurrent()) setNotice(uiText('E0497'));
     } catch {
       // Hook exposes the detailed error.
     } finally {
-      setCaptureBusy(false);
+      action.finish();
     }
   };
 
   const downloadCapture = async () => {
     const capture = state?.sourceCapture;
     if (!capture) return;
-    setCaptureBusy(true);
+    const action = actions.begin(['capture']);
+    if (!action) return;
     setNotice(undefined);
     try {
       const result = await downloadResolvedSource(capture.id);
-      setNotice(result.mode === 'merge' ? uiText('E0493') : uiText('E0462'));
+      if (action.isCurrent())
+        setNotice(result.mode === 'merge' ? uiText('E0493') : uiText('E0462'));
     } catch {
       // Hook exposes the detailed error.
     } finally {
-      setCaptureBusy(false);
+      action.finish();
     }
   };
 
   const cancelCapture = async () => {
     const capture = state?.sourceCapture;
     if (!capture) return;
-    setCaptureBusy(true);
+    const action = actions.begin(['capture']);
+    if (!action) return;
     setNotice(undefined);
     try {
       await cancelSourceCapture(capture.id);
-      setNotice(capture.status === 'resolved' ? uiText('E0498') : uiText('E0499'));
+      if (action.isCurrent())
+        setNotice(capture.status === 'resolved' ? uiText('E0498') : uiText('E0499'));
     } catch {
       // Hook exposes the detailed error.
     } finally {
-      setCaptureBusy(false);
+      action.finish();
     }
   };
 
@@ -471,6 +513,9 @@ export function App() {
           </div>
         </section>
 
+        {activeTab?.tabId != null && activeTab.url?.startsWith('https://www.bilibili.com/') ? (
+          <CacheRetryNotice key={JSON.stringify([activeTab.tabId, activeTab.url])} tabId={activeTab.tabId} url={activeTab.url} />
+        ) : null}
         {error ? (
           <InlineNotice tone="error">{error}</InlineNotice>
         ) : notice ? (
@@ -570,6 +615,7 @@ export function App() {
                 className="sr-only"
                 type="checkbox"
                 checked={allVisibleSelected}
+                disabled={visibleSelectable.length === 0}
                 onChange={(event) => toggleAll(event.target.checked)}
               />
               <span className="selection-box">
@@ -614,7 +660,7 @@ export function App() {
                   {...((currentArtwork?.url ?? presentation.poster)
                     ? { poster: currentArtwork?.url ?? presentation.poster }
                     : {})}
-                  loading={downloadingProductId === product.id}
+                  loading={actions.isPending(`product:${product.id}`)}
                   onQualityChange={(qualityId) =>
                     setSelectedQualityByProduct((current) => ({
                       ...current,
@@ -625,31 +671,29 @@ export function App() {
                 />
               );
             })}
-            {visibleAssets.map((asset) => (
-              <MediaCard
-                key={asset.id}
-                asset={asset}
-                selectable={asset.downloadable}
-                selected={selected.has(asset.id)}
-                onSelect={(checked) =>
-                  setSelected((current) => {
-                    const next = new Set(current);
-                    if (checked) next.add(asset.id);
-                    else next.delete(asset.id);
-                    return next;
-                  })
-                }
-                {...(asset.downloadable
-                  ? { onDownload: () => void startDownload([asset.id]) }
-                  : asset.url.startsWith('blob:') &&
-                      (asset.kind === 'video' || asset.kind === 'audio')
-                    ? {
-                        onResolve: () => void beginSourceCapture(asset.id),
-                        resolving: resolvingAssetId === asset.id,
-                      }
-                    : {})}
-              />
-            ))}
+            <WindowedMediaList
+              items={visibleAssets}
+              renderItem={(asset) => (
+                <MediaCard
+                  key={asset.id}
+                  asset={asset}
+                  downloading={actions.isPending(`asset:${asset.id}`)}
+                  selectable={asset.downloadable}
+                  selected={asset.downloadable && selected.has(asset.id)}
+                  onSelect={(checked) => selection.select([asset.id], checked)}
+                  {...(asset.downloadable
+                    ? { onDownload: () => void startDownload([asset.id]) }
+                    : asset.url.startsWith('blob:') &&
+                        (asset.kind === 'video' || asset.kind === 'audio')
+                      ? {
+                          onResolve: () => void beginSourceCapture(asset.id),
+                          resolving: actions.isPending(`resolve:${asset.id}`),
+                          resolveDisabled: captureBusy,
+                        }
+                      : {})}
+                />
+              )}
+            />
           </div>
         ) : (
           <StateView
@@ -674,26 +718,30 @@ export function App() {
         )}
 
         {rawAssets.length > 0 ? (
-          <details className="surface-card raw-resource-section">
+          <details
+            className="surface-card raw-resource-section"
+            onToggle={(event) => setRawResourcesOpen(event.currentTarget.open)}
+          >
             <summary>
               {uiText('E0515')}
               {rawAssets.length}）
             </summary>
             <p> {uiText('E0516')} </p>
-            <div className="media-grid">
-              {rawAssets.map((asset) => (
-                <MediaCard key={asset.id} asset={asset} compact />
-              ))}
-            </div>
+            {rawResourcesOpen ? (
+              <WindowedMediaList
+                items={rawAssets}
+                renderItem={(asset) => <MediaCard key={asset.id} asset={asset} compact />}
+              />
+            ) : null}
           </details>
         ) : null}
       </div>
 
-      {selected.size > 0 ? (
+      {selectedIds.length > 0 ? (
         <aside className="selection-bar" aria-label={uiText('E0517')}>
           <span className="selection-bar__copy">
             <strong>
-              {uiText('E0518')} {selected.size} {uiText('E0474')}
+              {uiText('E0518')} {selectedIds.length} {uiText('E0474')}
             </strong>
             <span>
               {canMerge
@@ -705,7 +753,7 @@ export function App() {
             </span>
           </span>
           <span className="selection-bar__actions">
-            <Button variant="ghost" size="sm" onClick={() => setSelected(new Set())}>
+            <Button variant="ghost" size="sm" onClick={() => selection.clear()}>
               {' '}
               {uiText('E0522')}{' '}
             </Button>
@@ -724,8 +772,8 @@ export function App() {
               variant="primary"
               size="md"
               icon="download"
-              loading={batchBusy}
-              onClick={() => void startDownload([...selected])}
+              loading={selectedIds.some((id) => actions.isPending(`asset:${id}`))}
+              onClick={() => void startDownload(selectedIds)}
             >
               {' '}
               {uiText('E0033')}{' '}

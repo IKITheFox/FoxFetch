@@ -2,12 +2,14 @@ import type {
   CompletedRemux,
   FileSystemFileHandleLike,
   MergeCapability,
+  MergeDiagnosticStage,
   MergeFailureDetail,
   RemuxProgress,
   SeparateTrackMergeRequest,
 } from '../../modules/merge';
 import type {
   CompletedStandardSeparateExport,
+  StandardSeparateOutputKind,
   StandardSeparateOutputHandles,
 } from '../../modules/exports';
 
@@ -34,18 +36,42 @@ export type JobWorkerRequest =
     }
   | { type: 'CANCEL'; jobId: string; attemptId: string };
 
+export type WorkerStagingCleanup = 'done' | 'ownership-changed';
+
 export type JobWorkerEvent =
   | { type: 'ACK' | 'HEARTBEAT'; jobId: string; attemptId: string }
-  | { type: 'CAPABILITY'; jobId: string; attemptId: string; capability: MergeCapability }
+  | { type: 'STALL'; jobId: string; attemptId: string; stage: MergeDiagnosticStage }
+  | {
+      type: 'CAPABILITY';
+      jobId: string;
+      attemptId: string;
+      capability: MergeCapability;
+      stagingCleanup?: WorkerStagingCleanup;
+    }
   | { type: 'PROGRESS'; jobId: string; attemptId: string; progress: RemuxProgress }
-  | { type: 'COMPLETED'; jobId: string; attemptId: string; result: CompletedRemux }
+  | {
+      type: 'COMPLETED';
+      jobId: string;
+      attemptId: string;
+      result: CompletedRemux;
+      output: Blob;
+      stagingCleanup?: WorkerStagingCleanup;
+    }
   | {
       type: 'SEPARATE_COMPLETED';
       jobId: string;
       attemptId: string;
       result: CompletedStandardSeparateExport;
+      outputs: Partial<Record<StandardSeparateOutputKind, Blob>>;
+      stagingCleanup?: WorkerStagingCleanup;
     }
-  | { type: 'FAILED'; jobId: string; attemptId: string; failure: MergeFailureDetail };
+  | {
+      type: 'FAILED';
+      jobId: string;
+      attemptId: string;
+      failure: MergeFailureDetail;
+      stagingCleanup?: WorkerStagingCleanup;
+    };
 
 export function isCurrentJobWorkerAttempt(
   event: Pick<JobWorkerEvent, 'jobId' | 'attemptId'>,

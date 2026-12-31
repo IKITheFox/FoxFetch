@@ -1,5 +1,6 @@
 import { mergeError } from './errors';
 import { checkMergeAborted, withMergeDeadline } from './runtime-control';
+import { inheritBlobReadScope } from './blob-read-scope';
 import type { MergeSourceTimelineDiagnostic } from './types';
 
 export interface IsoBmffTrackTimeline {
@@ -13,14 +14,26 @@ export interface IsoBmffTrackTimeline {
 export interface IsoBmffTimeline {
   movieTimescale: number;
   tracks: IsoBmffTrackTimeline[];
+  fragmented?: true;
 }
 
 type Box = { type: string; payload: number; end: number };
 type MutableTrack = Partial<IsoBmffTrackTimeline>;
 type OpenEndedEdit = { track: MutableTrack; position: number; width: 4 | 8 };
 const MAX_METADATA_BYTES = 4096;
+const TIMING_BOX_PARENT: Readonly<Record<string, string>> = {
+  moov: 'root',
+  trak: 'moov',
+  mvhd: 'moov',
+  tkhd: 'trak',
+  mdia: 'trak',
+  edts: 'trak',
+  mdhd: 'mdia',
+  hdlr: 'mdia',
+  elst: 'edts',
+};
 
-/** Read only ISO-BMFF timing metadata, never media payloads or arbitrary strings. */
+/** Interpret only timing metadata. Bounded read-ahead may include uninterpreted adjacent bytes. */
 async function readIsoBmffTimeline(
   blob: Blob,
   signal?: AbortSignal,
@@ -52,14 +65,28 @@ async function readIsoBmffTimeline(
       canDownloadSeparately: true,
     });
   }
+  // One invocation-local window, not a media-body or cross-file cache. Coalesce
+  // nearby headers/payloads while retaining all per-box and per-field validation.
+  // A miss may read adjacent bytes, but never more than MAX_METADATA_BYTES.
+  let readWindow: Uint8Array<ArrayBuffer> | undefined;
+  let windowStart = 0;
   const read = async (start: number, end: number) => {
     checkMergeAborted(signal);
-    return new Uint8Array(
-      await withMergeDeadline(blob.slice(start, end).arrayBuffer(), {
+    if (readWindow && start >= windowStart && end <= windowStart + readWindow.byteLength)
+      return readWindow.subarray(start - windowStart, end - windowStart);
+    readWindow = undefined;
+    const windowEnd = start + Math.min(MAX_METADATA_BYTES, blob.size - start);
+    const bytes = new Uint8Array(
+      await withMergeDeadline(blob.slice(start, windowEnd).arrayBuffer(), {
         ...(signal ? { signal } : {}),
         stage: 'media-metadata',
       }),
     );
+    checkMergeAborted(signal);
+    if (bytes.byteLength !== windowEnd - start || end > windowEnd) unsupported('invalid-box');
+    windowStart = start;
+    readWindow = bytes;
+    return bytes.subarray(0, end - start);
   };
   const ascii = (bytes: Uint8Array, offset: number) =>
     String.fromCharCode(...bytes.subarray(offset, offset + 4));
@@ -119,18 +146,24 @@ async function readIsoBmffTimeline(
     end: number,
     depth: number,
     track?: MutableTrack,
+    parent = 'root',
   ): Promise<void> => {
     if (depth > 8) unsupported('metadata-limit');
     for (const box of await boxes(start, end)) {
+      // A matching four-character name outside its owning container is not
+      // timing evidence for this movie/track. Unknown optional boxes stay ignored.
+      const expectedParent = TIMING_BOX_PARENT[box.type];
+      if (expectedParent && expectedParent !== parent)
+        unsupported('invalid-box', context(box.type, track));
       if (box.type === 'moov') {
         if (++moovCount !== 1) unsupported('duplicate-metadata', context('moov'));
-        await walk(box.payload, box.end, depth + 1);
+        await walk(box.payload, box.end, depth + 1, undefined, box.type);
       } else if (box.type === 'trak') {
         const next: MutableTrack = {};
         tracks.push(next);
-        await walk(box.payload, box.end, depth + 1, next);
+        await walk(box.payload, box.end, depth + 1, next, box.type);
       } else if (box.type === 'mdia' || box.type === 'edts') {
-        await walk(box.payload, box.end, depth + 1, track);
+        await walk(box.payload, box.end, depth + 1, track, box.type);
       } else if (box.type === 'mvex' && depth === 1 && !track) {
         movieExtends = true;
       } else if (box.type === 'moof' && depth === 0) {
@@ -263,7 +296,11 @@ async function readIsoBmffTimeline(
     }
     ids.add(track.id);
   }
-  return { movieTimescale, tracks: tracks as IsoBmffTrackTimeline[] };
+  return {
+    movieTimescale,
+    tracks: tracks as IsoBmffTrackTimeline[],
+    ...(movieFragments ? { fragmented: true } : {}),
+  };
 }
 
 /** Metadata only: an openEnded edit is evidence, not permission to ignore its offset. */
@@ -341,5 +378,5 @@ export async function createIsoBmffTimelineReadView(
   }
   checkMergeAborted(signal);
   parts.push(blob.slice(cursor));
-  return new Blob(parts, { type: blob.type });
+  return inheritBlobReadScope(new Blob(parts, { type: blob.type }), blob);
 }

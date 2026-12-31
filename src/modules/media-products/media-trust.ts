@@ -20,6 +20,7 @@ export type MediaProductPlaybackAnchor = Omit<
 
 export interface MediaAssetTrustContext {
   pageUrl: string;
+  providerIdentity?: string;
   anchor?: MediaProductPlaybackAnchor;
   duration?: number;
   frameId?: number;
@@ -90,7 +91,8 @@ function canonicalUrl(value: string): string | undefined {
   try {
     const url = new URL(value);
     url.hash = '';
-    for (const name of ['range', 'rn', 'rbuf']) url.searchParams.delete(name);
+    // Query fields may select different tracks or be signed on arbitrary CDNs.
+    // Only fragments are absent from the actual HTTP request identity.
     return url.href;
   } catch {
     return undefined;
@@ -146,6 +148,20 @@ export function providerIdentityMatchesPage(pageUrl: string, providerIdentity?: 
   } catch {
     return false;
   }
+}
+
+/** A retained catalog can contain tracks for several parts of one BVID.
+ * Unrelated observations (including images) have no part binding to compare. */
+export function matchesCurrentBilibiliPart(
+  asset: MediaAsset,
+  context: Pick<MediaAssetTrustContext, 'pageUrl' | 'providerIdentity'>,
+): boolean {
+  const rep = asset.representation;
+  const owner = context.providerIdentity;
+  if (rep?.provider !== 'bilibili' || owner == null) return true;
+  const match = /^bilibili:(BV[0-9a-z]+):([1-9]\d*)$/iu.exec(owner);
+  return !!match && rep.bvid?.toUpperCase() === match[1]!.toUpperCase() &&
+    rep.cid === match[2] && providerIdentityMatchesPage(context.pageUrl, owner);
 }
 
 function isTelemetryUrl(value: string): boolean {
@@ -217,19 +233,26 @@ function expectedFrame(context: MediaAssetTrustContext): number | undefined {
 export function selectPrimaryVideoAnchor(
   elements: readonly MediaElementInfo[],
 ): MediaProductPlaybackAnchor | undefined {
-  const selected = elements
-    .filter(
-      (element) =>
-        element.kind === 'video' &&
-        element.visibleArea > 0 &&
-        (element.duration == null || (Number.isFinite(element.duration) && element.duration > 0)),
-    )
-    .toSorted(
-      (left, right) =>
-        right.visibleArea - left.visibleArea ||
-        Number(left.paused) - Number(right.paused) ||
-        right.lastActiveAt - left.lastActiveAt,
-    )[0];
+  const eligible = (element: MediaElementInfo) =>
+    element.kind === 'video' && element.visibleArea > 0 &&
+    (element.duration == null || (Number.isFinite(element.duration) && element.duration > 0));
+  const rank = (left: MediaElementInfo, right: MediaElementInfo) =>
+    right.visibleArea - left.visibleArea ||
+    Number(left.paused) - Number(right.paused) ||
+    right.lastActiveAt - left.lastActiveAt;
+  let selected: MediaElementInfo | undefined;
+  for (const element of elements) {
+    if (!eligible(element)) continue;
+    // Legacy nonfinite ordering is not a total order. Preserve the stable-sort
+    // behavior for those records rather than silently changing their winner.
+    if (!Number.isFinite(element.visibleArea) || !Number.isFinite(element.lastActiveAt) ||
+        typeof element.paused !== 'boolean') {
+      selected = elements.filter(eligible).toSorted(rank)[0];
+      break;
+    }
+    // Strict comparison preserves the first input on a complete tie.
+    if (!selected || rank(element, selected) < 0) selected = element;
+  }
   if (!selected) return undefined;
   return {
     frameId: selected.frameId,
@@ -313,7 +336,8 @@ export function assessMediaAssetTrust(
   if (relation === 'mismatch') return reject('duration-mismatch');
 
   const isBlob = asset.url.startsWith('blob:');
-  const isHttp = /^https?:\/\//iu.test(asset.url);
+  const httpIdentity = /^https?:\/\//iu.test(asset.url) ? canonicalUrl(asset.url) : undefined;
+  const isHttp = httpIdentity !== undefined;
   if (!isBlob && !isHttp) return reject('unsupported-url');
 
   let score = 0;
@@ -369,7 +393,8 @@ export function assessMediaAssetTrust(
   }
 
   const source = context.anchor?.sourceUrl;
-  if (source && /^https?:\/\//iu.test(source) && canonicalUrl(source) === canonicalUrl(asset.url)) {
+  const sourceIdentity = source && /^https?:\/\//iu.test(source) ? canonicalUrl(source) : undefined;
+  if (sourceIdentity !== undefined && sourceIdentity === httpIdentity) {
     score += 90;
     reasons.push('source-match');
   }
@@ -400,5 +425,5 @@ export function isTrustedMediaAssetForDisplay(
   asset: MediaAsset,
   context: MediaAssetTrustContext,
 ): boolean {
-  return assessMediaAssetTrust(asset, context).trusted;
+  return matchesCurrentBilibiliPart(asset, context) && assessMediaAssetTrust(asset, context).trusted;
 }

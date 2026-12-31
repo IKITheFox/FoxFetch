@@ -1,9 +1,15 @@
 import { ALL_FORMATS, BlobSource, EncodedPacketSink, Input } from 'mediabunny';
+import { withBlobReadScope } from '../merge/blob-read-scope';
 import type { YouTubeSelectionPlan } from './selection';
 import type { YouTubeDirectSession } from './sources/direct-session';
 import { acquireYouTubeDirectFile } from './sources/direct-file';
 import { verifyYouTubeTrackParameters } from './track-verification';
 import type { YouTubePreparationStage } from './preparation-stage';
+import {
+  createPrivatePreparationCleanup,
+  failWithPrivatePreparationCleanup,
+  removePrivateEntryIfPresent,
+} from './preparation-cleanup';
 
 /** Scan actual packet payloads through the end of both tracks. This is not a
  * decoder or a perceptual playback/sync test, which still needs real acceptance.
@@ -15,12 +21,21 @@ export async function verifyYouTubeDirectTimeline(
 ) {
   if (!Number.isFinite(duration) || duration <= 0) throw new Error('SOURCE_DURATION_INVALID');
   signal.throwIfAborted();
+  return withBlobReadScope(
+    (scope) => inspectDirectTimeline(scope.own(file), duration, signal),
+    () => signal.throwIfAborted(),
+  );
+}
+
+async function inspectDirectTimeline(file: Blob, duration: number, signal: AbortSignal) {
   const input = new Input({
     formats: ALL_FORMATS,
     source: new BlobSource(file, { maxCacheSize: 8 * 1024 * 1024 }),
   });
-  const abort = () => input.dispose();
-  signal.addEventListener('abort', abort, { once: true });
+  const dispose = () => {
+    if (!input.disposed) input.dispose();
+  };
+  signal.addEventListener('abort', dispose, { once: true });
   try {
     const video = await input.getVideoTracks();
     const audio = await input.getAudioTracks();
@@ -55,9 +70,13 @@ export async function verifyYouTubeDirectTimeline(
       throw new Error('TIMELINE_MISMATCH');
     signal.throwIfAborted();
     return timelines;
+  } catch (error) {
+    // Disposing the demuxer can reject its pending read before the OS read settles.
+    signal.throwIfAborted();
+    throw error;
   } finally {
-    signal.removeEventListener('abort', abort);
-    input.dispose();
+    signal.removeEventListener('abort', dispose);
+    dispose();
   }
 }
 
@@ -74,6 +93,9 @@ export async function prepareYouTubeDirectOutput(
     onStage?: (stage: YouTubePreparationStage) => void;
   },
 ) {
+  options = { ...options };
+  session = { ...session };
+  plan = { ...plan, video: { ...plan.video } };
   options.signal.throwIfAborted();
   if (plan.mode !== 'merge' || !plan.container) throw new Error('OUTPUT_MODE_MISMATCH');
   const sourceContainer = /^video\/(mp4|webm)(?:;|$)/u.exec(plan.video.mime)?.[1] as
@@ -93,18 +115,17 @@ export async function prepareYouTubeDirectOutput(
   )
     throw new Error('SELECTION_CHANGED');
   const root = options.root ?? (await navigator.storage.getDirectory());
+  options.signal.throwIfAborted();
   const name = `youtube-direct-${crypto.randomUUID()}`;
   const directory = await root.getDirectoryHandle(name, { create: true });
-  let disposed = false;
-  const dispose = async () => {
-    if (!disposed) {
-      await root.removeEntry(name, { recursive: true });
-      disposed = true;
-    }
-  };
+  const dispose = createPrivatePreparationCleanup([
+    () => removePrivateEntryIfPresent(root, name, { recursive: true }),
+  ]);
   let stream: FileSystemWritableFileStream | undefined;
   try {
+    options.signal.throwIfAborted();
     const handle = await directory.getFileHandle(`source.${sourceContainer}`, { create: true });
+    options.signal.throwIfAborted();
     stream = await handle.createWritable();
     options.signal.throwIfAborted();
     options.onStage?.('downloading');
@@ -118,6 +139,7 @@ export async function prepareYouTubeDirectOutput(
     });
     options.signal.throwIfAborted();
     const file = await handle.getFile();
+    options.signal.throwIfAborted();
     if (file.size !== evidence.bytes) throw new Error('SOURCE_SIZE_MISMATCH');
     options.onStage?.('verifying-output');
     const parameters = await verifyYouTubeTrackParameters(
@@ -138,8 +160,9 @@ export async function prepareYouTubeDirectOutput(
       dispose,
     };
   } catch (error) {
-    await stream?.abort().catch(() => undefined);
-    await dispose();
-    throw error;
+    await Promise.resolve()
+      .then(() => stream?.abort())
+      .catch(() => undefined);
+    return failWithPrivatePreparationCleanup(error, dispose);
   }
 }

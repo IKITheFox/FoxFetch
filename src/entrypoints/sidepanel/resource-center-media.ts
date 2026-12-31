@@ -31,33 +31,46 @@ export function buildResourceCenterMediaInventory(
       product.videoTracks.length > 0 &&
       (product.capabilities.complete || product.capabilities.videoOnly),
   );
-  const productAssetIds = new Set(
-    products.flatMap((product) =>
-      [...product.videoTracks, ...product.audioTracks].flatMap((track) =>
-        track.sources.map((source) => source.id),
-      ),
-    ),
-  );
+  const productAssetIds = new Set<string>();
+  const counts: Record<MediaKind, number> = {
+    image: 0,
+    video: products.length,
+    audio: 0,
+    playlist: 0,
+  };
+  for (const product of products) {
+    for (const track of product.videoTracks) {
+      for (const source of track.sources) productAssetIds.add(source.id);
+    }
+    for (const track of product.audioTracks) {
+      for (const source of track.sources) productAssetIds.add(source.id);
+    }
+    if (product.capabilities.audioOnly) counts.audio += 1;
+  }
   const assets = allAssets.filter(
     (asset) =>
       !productAssetIds.has(asset.id) &&
       (showPlaylists || asset.kind !== 'playlist') &&
       isTrustedMediaAssetForDisplay(asset, info),
   );
-  const primaryAssetIds = new Set(assets.map((asset) => asset.id));
+  const primaryAssetIds = new Set<string>();
+  for (const asset of assets) {
+    primaryAssetIds.add(asset.id);
+    switch (asset.kind) {
+      case 'image':
+      case 'video':
+      case 'audio':
+      case 'playlist':
+        counts[asset.kind] += 1;
+        break;
+    }
+  }
   const rawAssets = allAssets.filter((asset) => !primaryAssetIds.has(asset.id));
 
   return {
     products,
     assets,
     rawAssets,
-    counts: {
-      image: assets.filter((asset) => asset.kind === 'image').length,
-      video: products.length + assets.filter((asset) => asset.kind === 'video').length,
-      audio:
-        products.filter((product) => product.capabilities.audioOnly).length +
-        assets.filter((asset) => asset.kind === 'audio').length,
-      playlist: assets.filter((asset) => asset.kind === 'playlist').length,
-    },
+    counts,
   };
 }

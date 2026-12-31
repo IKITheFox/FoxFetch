@@ -1697,6 +1697,18 @@
   max-width: 100%;
   gap: 8px;
 }
+.windowed-media-list { min-width: 0; }
+.windowed-media-list__mode {
+  display: block;
+  margin: 0 0 8px auto;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.windowed-media-list__viewport { position: relative; overflow-anchor: none; }
+.windowed-media-list__row { position: absolute; top: 0; left: 0; right: 0; }
 .task-strip {
   display: flex;
   align-items: center;

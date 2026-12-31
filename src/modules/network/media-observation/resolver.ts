@@ -70,10 +70,20 @@ class UrlDisjointSet {
 
   find(url: string): string {
     this.add(url);
-    const parent = this.parents.get(url) ?? url;
-    if (parent === url) return url;
-    const root = this.find(parent);
-    this.parents.set(url, root);
+    // Redirect chains may exceed the engine's call stack. Walk then compress
+    // in place without allocating a second path array or changing roots.
+    let root = url;
+    let parent = this.parents.get(root) ?? root;
+    while (parent !== root) {
+      root = parent;
+      parent = this.parents.get(root) ?? root;
+    }
+    let current = url;
+    while (current !== root) {
+      const next = this.parents.get(current) ?? root;
+      this.parents.set(current, root);
+      current = next;
+    }
     return root;
   }
 
@@ -340,6 +350,7 @@ function classifyCandidate(
 ): CandidateSignal | undefined {
   const terminal = observations.at(-1);
   if (!terminal || !isUsableStatus(terminal.status)) return undefined;
+  if (terminal.trackProbePending === true) return undefined;
   const method = requestMethod(terminal);
   if (method !== 'GET' && method !== 'HEAD') return undefined;
   if (isKnownTelemetryUrl(url)) return undefined;
@@ -539,14 +550,18 @@ function observedRangeBytes(observations: readonly NetworkMediaObservation[]): n
 }
 
 function knownResourceSize(observations: readonly NetworkMediaObservation[]): number | undefined {
-  const sizes = observations.flatMap((item) => {
-    const values: number[] = [];
-    if (item.size != null && Number.isFinite(item.size) && item.size > 0) values.push(item.size);
+  let maximum: number | undefined;
+  for (const item of observations) {
+    const size = item.size;
+    if (size != null && Number.isFinite(size) && size > 0) {
+      maximum = maximum == null ? size : Math.max(maximum, size);
+    }
     const total = item.range?.total;
-    if (total != null && Number.isFinite(total) && total > 0) values.push(total);
-    return values;
-  });
-  return sizes.length > 0 ? Math.max(...sizes) : undefined;
+    if (total != null && Number.isFinite(total) && total > 0) {
+      maximum = maximum == null ? total : Math.max(maximum, total);
+    }
+  }
+  return maximum;
 }
 
 function terminalUrlForGroup(observations: readonly NetworkMediaObservation[]): string {
@@ -703,34 +718,50 @@ function originOf(value: string): string | undefined {
   }
 }
 
-function overlaps<T>(left: readonly T[], right: readonly T[]): boolean {
-  const rightSet = new Set(right);
-  return left.some((item) => rightSet.has(item));
+interface TrackContext {
+  candidate: ResolvedNetworkMediaCandidate;
+  streamId: string | undefined;
+  documentIds: ReadonlySet<string>;
+  frameIds: ReadonlySet<number>;
+  origins?: ReadonlySet<string>;
 }
 
-function contextsMatch(
-  video: ResolvedNetworkMediaCandidate,
-  audio: ResolvedNetworkMediaCandidate,
-): boolean {
-  const videoGoogle = googleVideoUrlInfo(video.url);
-  const audioGoogle = googleVideoUrlInfo(audio.url);
-  if (videoGoogle || audioGoogle) {
-    if (!videoGoogle || !audioGoogle || videoGoogle.streamId !== audioGoogle.streamId) {
+function trackContext(candidate: ResolvedNetworkMediaCandidate): TrackContext {
+  return {
+    candidate,
+    streamId: googleVideoUrlInfo(candidate.url)?.streamId,
+    documentIds: new Set(candidate.documentIds),
+    frameIds: new Set(candidate.frameIds),
+  };
+}
+
+function overlaps<T>(left: ReadonlySet<T>, right: ReadonlySet<T>): boolean {
+  for (const item of left) if (right.has(item)) return true;
+  return false;
+}
+
+function contextOrigins(context: TrackContext): ReadonlySet<string> {
+  // Most tracks already have document identity. Resolve fallback origins only
+  // when needed, once per candidate and only for this recommendation call.
+  return (context.origins ??= new Set(
+    context.candidate.initiators.map(originOf).filter((item): item is string => Boolean(item)),
+  ));
+}
+
+function contextsMatch(video: TrackContext, audio: TrackContext): boolean {
+  if (video.streamId || audio.streamId) {
+    if (!video.streamId || !audio.streamId || video.streamId !== audio.streamId) {
       return false;
     }
   }
 
-  if (video.documentIds.length > 0 && audio.documentIds.length > 0) {
+  if (video.documentIds.size > 0 && audio.documentIds.size > 0) {
     return overlaps(video.documentIds, audio.documentIds);
   }
 
-  const videoOrigins = video.initiators
-    .map(originOf)
-    .filter((item): item is string => Boolean(item));
-  const audioOrigins = audio.initiators
-    .map(originOf)
-    .filter((item): item is string => Boolean(item));
-  if (videoOrigins.length > 0 && audioOrigins.length > 0) {
+  const videoOrigins = contextOrigins(video);
+  const audioOrigins = contextOrigins(audio);
+  if (videoOrigins.size > 0 && audioOrigins.size > 0) {
     return overlaps(videoOrigins, audioOrigins);
   }
 
@@ -782,19 +813,33 @@ function bestHighConfidencePair(
     )
     .sort(compareTracks);
 
-  const pairs = videos.flatMap((video) =>
-    audios.filter((audio) => contextsMatch(video, audio)).map((audio) => ({ video, audio })),
-  );
-  return pairs.sort(
-    (left, right) =>
-      Math.min(right.video.confidenceScore, right.audio.confidenceScore) -
-        Math.min(left.video.confidenceScore, left.audio.confidenceScore) ||
-      (right.video.size ?? 0) +
-        (right.audio.size ?? 0) -
-        ((left.video.size ?? 0) + (left.audio.size ?? 0)) ||
-      Math.max(right.video.lastSeenAt, right.audio.lastSeenAt) -
-        Math.max(left.video.lastSeenAt, left.audio.lastSeenAt),
-  )[0];
+  if (videos.length === 0 || audios.length === 0) return undefined;
+  const videoContexts = videos.map(trackContext);
+  const audioContexts = audios.map(trackContext);
+  let bestVideo: ResolvedNetworkMediaCandidate | undefined;
+  let bestAudio: ResolvedNetworkMediaCandidate | undefined;
+  for (const videoContext of videoContexts) {
+    for (const audioContext of audioContexts) {
+      if (!contextsMatch(videoContext, audioContext)) continue;
+      const video = videoContext.candidate;
+      const audio = audioContext.candidate;
+      // Keep the original sorted traversal and strict comparison: exact ties
+      // retain the first pair, just like the former stable Cartesian sort.
+      if (
+        !bestVideo ||
+        !bestAudio ||
+        (Math.min(bestVideo.confidenceScore, bestAudio.confidenceScore) -
+          Math.min(video.confidenceScore, audio.confidenceScore) ||
+          (bestVideo.size ?? 0) + (bestAudio.size ?? 0) - ((video.size ?? 0) + (audio.size ?? 0)) ||
+          Math.max(bestVideo.lastSeenAt, bestAudio.lastSeenAt) -
+            Math.max(video.lastSeenAt, audio.lastSeenAt)) < 0
+      ) {
+        bestVideo = video;
+        bestAudio = audio;
+      }
+    }
+  }
+  return bestVideo && bestAudio ? { video: bestVideo, audio: bestAudio } : undefined;
 }
 
 export function recommendNetworkMediaTracks(

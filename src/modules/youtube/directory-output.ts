@@ -1,13 +1,33 @@
 import {
   ExtensionDirectoryHandleStore,
   verifyDirectoryPermission,
+  verifyDirectoryFileSnapshots,
   writeVerifiedBlobToDirectory,
+  type FileSystemDirectoryHandleLike,
   type StoredDirectoryHandle,
   type WrittenDirectoryFile,
 } from '../downloads/directory-handle-store';
 import { validateDownloadFilename } from '../downloads/download-target';
+import { validateYouTubeAllocatedFilename } from './allocated-filename';
 
 type DirectoryLookup = { get(handleId: string): Promise<StoredDirectoryHandle | undefined> };
+
+function readDirectoryRecord(handleId: string, lookup?: DirectoryLookup) {
+  return lookup
+    ? lookup.get(handleId)
+    : new ExtensionDirectoryHandleStore().get(handleId, { closeAfterRead: true });
+}
+
+function resolvedDirectory(
+  record: StoredDirectoryHandle | undefined,
+  handleId: string,
+): FileSystemDirectoryHandleLike {
+  // Bind the capability, not a mutable container returned by an injected lookup.
+  const handle = record?.handle;
+  if (!handle || record?.metadata.handleId !== handleId || record.metadata.name !== handle.name)
+    throw new Error('DIRECTORY_TARGET_UNAVAILABLE');
+  return handle;
+}
 
 function assertYouTubeDirectoryId(handleId: string): void {
   if (
@@ -34,28 +54,19 @@ export async function assertYouTubeDirectoryAccess(
   options: { signal: AbortSignal; assertCurrent: () => Promise<void>; store?: DirectoryLookup },
 ): Promise<void> {
   const handleId = target.handleId;
+  const { signal, assertCurrent, store: lookup } = options;
   assertYouTubeDirectoryId(handleId);
-  options.signal.throwIfAborted();
-  await options.assertCurrent();
-  options.signal.throwIfAborted();
-  const ownedStore = options.store ? undefined : new ExtensionDirectoryHandleStore();
-  try {
-    const record = await (options.store ?? ownedStore!).get(handleId);
-    options.signal.throwIfAborted();
-    if (
-      !record ||
-      record.metadata.handleId !== handleId ||
-      record.metadata.name !== record.handle.name
-    )
-      throw new Error('DIRECTORY_TARGET_UNAVAILABLE');
-    if ((await verifyDirectoryPermission(record.handle)) !== 'granted')
-      throw new Error('DIRECTORY_PERMISSION_REQUIRED');
-    options.signal.throwIfAborted();
-    await options.assertCurrent();
-    options.signal.throwIfAborted();
-  } finally {
-    await ownedStore?.close();
-  }
+  signal.throwIfAborted();
+  await assertCurrent();
+  signal.throwIfAborted();
+  const record = await readDirectoryRecord(handleId, lookup);
+  signal.throwIfAborted();
+  const directory = resolvedDirectory(record, handleId);
+  if ((await verifyDirectoryPermission(directory)) !== 'granted')
+    throw new Error('DIRECTORY_PERMISSION_REQUIRED');
+  signal.throwIfAborted();
+  await assertCurrent();
+  signal.throwIfAborted();
 }
 
 /** Read-only verification against a still-owned, already-verified source Blob.
@@ -63,12 +74,12 @@ export async function assertYouTubeDirectoryAccess(
 export async function verifyYouTubeDirectoryOutput(
   allocation: YouTubeDirectoryAllocation,
   verifiedFile: Blob,
-  options: { signal: AbortSignal; store?: DirectoryLookup },
+  options: { signal: AbortSignal; requestedName: string; store?: DirectoryLookup },
 ): Promise<void> {
   const { handleId, fileName, size } = allocation;
+  const { signal, requestedName, store: lookup } = options;
   assertYouTubeDirectoryId(handleId);
-  if (validateDownloadFilename(fileName) !== fileName)
-    throw new Error('DIRECTORY_FILENAME_INVALID');
+  validateYouTubeAllocatedFilename(requestedName, fileName);
   if (
     !(verifiedFile instanceof Blob) ||
     !Number.isSafeInteger(size) ||
@@ -76,47 +87,34 @@ export async function verifyYouTubeDirectoryOutput(
     verifiedFile.size !== size
   )
     throw new Error('DIRECTORY_SOURCE_SIZE_INVALID');
-  options.signal.throwIfAborted();
-  const ownedStore = options.store ? undefined : new ExtensionDirectoryHandleStore();
-  const store = options.store ?? ownedStore!;
-  try {
-    const record = await store.get(handleId);
-    options.signal.throwIfAborted();
-    if (
-      !record ||
-      record.metadata.handleId !== handleId ||
-      record.metadata.name !== record.handle.name
-    )
-      throw new Error('DIRECTORY_TARGET_UNAVAILABLE');
-    if ((await verifyDirectoryPermission(record.handle)) !== 'granted')
-      throw new Error('DIRECTORY_PERMISSION_REQUIRED');
-    options.signal.throwIfAborted();
-    if (!record.handle.getFileHandle) throw new Error('DIRECTORY_READ_UNAVAILABLE');
-    const handle = await record.handle.getFileHandle(fileName);
-    const saved = await handle.getFile();
-    if (saved.size !== size) throw new Error('DIRECTORY_OUTPUT_MISMATCH');
-    for (let offset = 0; offset < size; offset += 1024 * 1024) {
-      options.signal.throwIfAborted();
-      const [actual, expected] = await Promise.all([
-        saved.slice(offset, offset + 1024 * 1024).arrayBuffer(),
-        verifiedFile.slice(offset, offset + 1024 * 1024).arrayBuffer(),
-      ]);
-      options.signal.throwIfAborted();
-      const bytes = new Uint8Array(actual),
-        reference = new Uint8Array(expected);
-      if (
-        bytes.length !== reference.length ||
-        bytes.some((value, index) => value !== reference[index])
-      )
-        throw new Error('DIRECTORY_OUTPUT_MISMATCH');
-    }
-    const after = await handle.getFile();
-    options.signal.throwIfAborted();
-    if (after.size !== size || after.lastModified !== saved.lastModified)
-      throw new Error('DIRECTORY_OUTPUT_CHANGED');
-  } finally {
-    await ownedStore?.close();
-  }
+  signal.throwIfAborted();
+  const record = await readDirectoryRecord(handleId, lookup);
+  signal.throwIfAborted();
+  const directory = resolvedDirectory(record, handleId);
+  await verifyResolvedDirectoryOutput(directory, { fileName, size }, requestedName, verifiedFile, signal);
+}
+
+/** Verify against the already bound directory, without resolving the same key
+ * again after commit (that key might now refer to another capability). */
+async function verifyResolvedDirectoryOutput(
+  directory: FileSystemDirectoryHandleLike,
+  allocation: WrittenDirectoryFile,
+  requestedName: string,
+  verifiedFile: Blob,
+  signal: AbortSignal,
+): Promise<void> {
+  const { fileName, size } = allocation;
+  validateYouTubeAllocatedFilename(requestedName, fileName);
+  if ((await verifyDirectoryPermission(directory)) !== 'granted')
+    throw new Error('DIRECTORY_PERMISSION_REQUIRED');
+  signal.throwIfAborted();
+  if (!directory.getFileHandle) throw new Error('DIRECTORY_READ_UNAVAILABLE');
+  const handle = await directory.getFileHandle(fileName);
+  const saved = await handle.getFile();
+  if (saved.size !== size) throw new Error('DIRECTORY_OUTPUT_MISMATCH');
+  const verification = await verifyDirectoryFileSnapshots(handle, verifiedFile, saved, signal);
+  if (verification === 'mismatch') throw new Error('DIRECTORY_OUTPUT_MISMATCH');
+  if (verification === 'changed') throw new Error('DIRECTORY_OUTPUT_CHANGED');
 }
 
 /** Internal extension-origin adapter. The task owner must persist allocations
@@ -128,6 +126,8 @@ export async function saveYouTubeDirectoryOutput(
   expectedBytes: number,
   options: {
     signal: AbortSignal;
+    /** Cross-context ownership claim before the writer gains cleanup authority. */
+    validateAllocation?: (allocation: YouTubeDirectoryAllocation) => Promise<void>;
     recordAllocation: (allocation: YouTubeDirectoryAllocation) => Promise<void>;
     recordRemoval?: (allocation: YouTubeDirectoryAllocation) => Promise<void>;
     store?: DirectoryLookup;
@@ -136,7 +136,9 @@ export async function saveYouTubeDirectoryOutput(
   // Capture the chosen target before an asynchronous lookup; later UI changes
   // must not redirect an already-started save.
   const handleId = target.handleId;
+  const { signal, validateAllocation, recordAllocation, recordRemoval, store: lookup } = options;
   assertYouTubeDirectoryId(handleId);
+  const requestedName = validateDownloadFilename(filename);
   if (
     !(verifiedFile instanceof Blob) ||
     !Number.isSafeInteger(expectedBytes) ||
@@ -144,47 +146,47 @@ export async function saveYouTubeDirectoryOutput(
     verifiedFile.size !== expectedBytes
   )
     throw new Error('DIRECTORY_SOURCE_SIZE_INVALID');
-  options.signal.throwIfAborted();
-  const store = options.store ?? new ExtensionDirectoryHandleStore();
-  const ownedStore = options.store ? undefined : (store as ExtensionDirectoryHandleStore);
-  try {
-    const record = await store.get(handleId);
-    options.signal.throwIfAborted();
-    if (
-      !record ||
-      record.metadata.handleId !== handleId ||
-      record.metadata.name !== record.handle.name
-    )
-      throw new Error('DIRECTORY_TARGET_UNAVAILABLE');
-    // Query only: permission prompts require an explicit picker user gesture.
-    if ((await verifyDirectoryPermission(record.handle)) !== 'granted')
-      throw new Error('DIRECTORY_PERMISSION_REQUIRED');
-    options.signal.throwIfAborted();
-    const result = await writeVerifiedBlobToDirectory(
-      record.handle,
-      filename,
-      verifiedFile,
-      expectedBytes,
-      {
-        signal: options.signal,
-        onAllocated: async (file) => options.recordAllocation({ handleId, ...file }),
-        ...(options.recordRemoval
-          ? {
-              onRemoved: async (file: WrittenDirectoryFile) =>
-                options.recordRemoval!({ handleId, ...file }),
-            }
-          : {}),
+  signal.throwIfAborted();
+  const record = await readDirectoryRecord(handleId, lookup);
+  signal.throwIfAborted();
+  const directory = resolvedDirectory(record, handleId);
+  // Query only: permission prompts require an explicit picker user gesture.
+  if ((await verifyDirectoryPermission(directory)) !== 'granted')
+    throw new Error('DIRECTORY_PERMISSION_REQUIRED');
+  signal.throwIfAborted();
+  const result = await writeVerifiedBlobToDirectory(
+    directory,
+    requestedName,
+    verifiedFile,
+    expectedBytes,
+    {
+      signal,
+      validateAllocation: async (file) => {
+        validateYouTubeAllocatedFilename(requestedName, file.fileName);
+        await validateAllocation?.({ handleId, ...file });
       },
-    );
-    const allocation = { handleId, ...result };
-    // The writer has already committed. A late cancel must not relabel that
-    // output as canceled; finish read-only verification without deleting it.
-    await verifyYouTubeDirectoryOutput(allocation, verifiedFile, {
-      signal: new AbortController().signal,
-      store,
-    });
-    return allocation;
-  } finally {
-    await ownedStore?.close();
-  }
+      onAllocated: async (file) => {
+        validateYouTubeAllocatedFilename(requestedName, file.fileName);
+        await recordAllocation({ handleId, ...file });
+      },
+      ...(recordRemoval
+        ? {
+            onRemoved: async (file: WrittenDirectoryFile) => {
+              validateYouTubeAllocatedFilename(requestedName, file.fileName);
+              await recordRemoval({ handleId, ...file });
+            },
+          }
+        : {}),
+    },
+  );
+  // The writer has already committed. A late cancel must not relabel that
+  // output as canceled; finish read-only verification without deleting it.
+  await verifyResolvedDirectoryOutput(
+    directory,
+    result,
+    requestedName,
+    verifiedFile,
+    new AbortController().signal,
+  );
+  return { handleId, ...result };
 }

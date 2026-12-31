@@ -47,6 +47,19 @@ const captureCopy: Record<SourceCaptureStatus, CaptureCopy> = {
     icon: 'refresh',
     tone: 'active',
   },
+  recovery_required: {
+    get eyebrow() {
+      return uiText('E1823');
+    },
+    get title() {
+      return uiText('E1824');
+    },
+    get description() {
+      return uiText('E1825');
+    },
+    icon: 'refresh',
+    tone: 'neutral',
+  },
   waiting_for_playback: {
     get eyebrow() {
       return uiText('E0066');
@@ -151,7 +164,8 @@ export function SourceCapturePanel({
 }: SourceCapturePanelProps) {
   const copy = captureCopy[capture.status];
   const step = activeStep(capture.status);
-  const detail = capture.error || capture.message;
+  const needsRecovery = capture.status === 'recovery_required';
+  const detail = needsRecovery ? undefined : capture.error || capture.message;
 
   return (
     <section
@@ -177,7 +191,7 @@ export function SourceCapturePanel({
         {[uiText('E0088'), uiText('E0089'), uiText('E0086')].map((label, index) => {
           const stepNumber = index + 1;
           const isComplete = stepNumber < step || capture.status === 'resolved';
-          const isCurrent = stepNumber === step && capture.status !== 'cancelled';
+          const isCurrent = stepNumber === step && capture.status !== 'cancelled' && !needsRecovery;
 
           return (
             <li
@@ -201,7 +215,9 @@ export function SourceCapturePanel({
           {' '}
           {uiText('E0093')} <strong>{capture.candidateCount}</strong> {uiText('E0094')}{' '}
         </span>
-        {capture.videoAssetId && capture.audioAssetId ? <em>{uiText('E0095')}</em> : null}
+        {!needsRecovery && capture.videoAssetId && capture.audioAssetId ? (
+          <em>{uiText('E0095')}</em>
+        ) : null}
       </div>
 
       <div className="source-capture__actions">
@@ -217,10 +233,15 @@ export function SourceCapturePanel({
           </Button>
         ) : null}
         {capture.status === 'permission_required' ||
+        needsRecovery ||
         capture.status === 'failed' ||
         capture.status === 'cancelled' ? (
           <Button icon="refresh" variant="primary" size="sm" loading={busy} onClick={onRestart}>
-            {capture.status === 'permission_required' ? uiText('E0097') : uiText('E0098')}
+            {needsRecovery
+              ? uiText('E1826')
+              : capture.status === 'permission_required'
+                ? uiText('E0097')
+                : uiText('E0098')}
           </Button>
         ) : null}
         {capture.status === 'waiting_for_playback' || capture.status === 'capturing' ? (
@@ -229,7 +250,7 @@ export function SourceCapturePanel({
             {uiText('E0099')}{' '}
           </Button>
         ) : null}
-        {capture.status !== 'cancelled' ? (
+        {capture.status !== 'cancelled' && !needsRecovery ? (
           <Button variant="ghost" size="sm" disabled={busy} onClick={onCancel}>
             {capture.status === 'resolved' ? uiText('E0100') : uiText('E0101')}
           </Button>

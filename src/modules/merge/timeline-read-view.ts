@@ -1,8 +1,18 @@
 import { ALL_FORMATS, BlobSource, EncodedPacketSink, Input } from 'mediabunny';
 import { mergeError } from './errors';
-import { createIsoBmffTimelineReadView, inspectIsoBmffTimeline } from './iso-bmff-timeline';
+import {
+  createIsoBmffTimelineReadView,
+  inspectIsoBmffTimeline,
+  type IsoBmffTimeline,
+} from './iso-bmff-timeline';
 import { checkMergeAborted, withMergeDeadline } from './runtime-control';
 import type { RemuxProgress } from './types';
+
+export interface SourceTimelineInspection {
+  readonly blob: Blob;
+  readonly sourceKind: 'video' | 'audio';
+  readonly timeline: IsoBmffTimeline | null;
+}
 
 /**
  * The pinned demuxer ignores zero-duration edits. Read every packet's metadata
@@ -13,8 +23,14 @@ export async function prepareTimelineReadView(
   blob: Blob,
   sourceKind: 'video' | 'audio',
   options: { signal?: AbortSignal; onProgress?: (progress: RemuxProgress) => void } = {},
+  inspection?: SourceTimelineInspection,
 ): Promise<Blob> {
-  const timeline = await inspectIsoBmffTimeline(blob, options.signal, sourceKind);
+  options = { ...options };
+  checkMergeAborted(options.signal);
+  const timeline =
+    inspection?.blob === blob && inspection.sourceKind === sourceKind
+      ? inspection.timeline
+      : await inspectIsoBmffTimeline(blob, options.signal, sourceKind);
   const edited = timeline?.tracks.filter((track) => track.edit?.openEnded);
   if (!edited?.length) return blob;
   const input = new Input({

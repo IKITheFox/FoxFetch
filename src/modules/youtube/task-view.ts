@@ -17,13 +17,15 @@ import {
   updateMediaLocationLayout,
 } from '../../shared/media-location-dialog';
 import { mediaDownloadIcon, mediaSeparateDownloadIcon } from '../../shared/media-download-icon';
-import {
-  getMergeDownloadPathPolicy,
-  getLastVideoDirectory,
-  saveMergeDownloadPathPolicy,
-} from '../jobs/path-policy';
+import { getMergeDownloadPathPolicy, saveMergeDownloadPathPolicy } from '../jobs/path-policy';
+
+const displayLabel = (labels: object, key: string, fallback: string): string =>
+  Object.hasOwn(labels, key) ? ((labels as Record<string, string>)[key] ?? fallback) : fallback;
+const displayCount = (value: unknown): number | string =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : uiText('E0624');
 
 interface Session {
+  revision: number;
   jobId?: string;
   snapshot?: YouTubeTaskSnapshot;
   busy: boolean;
@@ -35,6 +37,9 @@ const terminal = (snapshot?: YouTubeTaskSnapshot) =>
   ['complete', 'failed', 'canceled'].includes(snapshot.state) &&
   !snapshot.cleanupPending;
 const errors: Record<string, string> = {
+  get TASK_OWNER_NOT_READY() {
+    return uiText('youtube.taskOwnerNotReady');
+  },
   get SABR_PART_TOO_LARGE() {
     return uiText('download.protocolPartLimit');
   },
@@ -214,6 +219,7 @@ export function renderYouTubeTaskControls(
   select: (selection: YouTubeSelection | null, supported: boolean, completeFile?: boolean) => void;
   refresh: () => void;
   selectSeparate: (selection: YouTubeSelection | null, supported: boolean) => void;
+  dispose: () => void;
 } {
   const key = `${options.tabId ?? 'page'}:${videoId}`;
   if (!sessions.has(key) && sessions.size >= 32) {
@@ -225,11 +231,42 @@ export function renderYouTubeTaskControls(
   }
   const full = !sessions.has(key) && sessions.size >= 32;
   const session: Session =
-    sessions.get(key) ?? (full ? { busy: true, notice: uiText('E1725') } : { busy: false });
+    sessions.get(key) ??
+    (full ? { revision: 0, busy: true, notice: uiText('E1725') } : { revision: 0, busy: false });
   if (!full) sessions.set(key, session);
   const doc = host.ownerDocument;
   const block = doc.createElement('div');
   block.dataset.youtubeTask = '';
+  let disposed = false;
+  const events = new AbortController();
+  let capabilityTimer: ReturnType<typeof setTimeout> | undefined;
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  let wakePoll: (() => void) | undefined;
+  const currentView = () => !disposed && block.isConnected && host.contains(block);
+  const on = <K extends keyof HTMLElementEventMap>(
+    element: HTMLElement,
+    type: K,
+    listener: (event: HTMLElementEventMap[K]) => void,
+  ) => {
+    element.addEventListener(
+      type,
+      (event) => {
+        // Removal may precede delivery of the lifetime observer's notification.
+        if (currentView()) listener(event);
+      },
+      { signal: events.signal },
+    );
+  };
+  const retire = () => {
+    if (disposed) return;
+    disposed = true;
+    events.abort();
+    clearTimeout(capabilityTimer);
+    clearTimeout(pollTimer);
+    capabilityTimer = pollTimer = undefined;
+    wakePoll?.();
+    wakePoll = undefined;
+  };
   if (options.sharedActions) {
     const summary = createMediaTaskSummary(doc, options.summaryTitle ?? uiText('E0796'));
     summary.preview.dataset.platform = 'youtube';
@@ -342,27 +379,27 @@ export function renderYouTubeTaskControls(
     locationTrigger.setAttribute('aria-expanded', 'false');
     locationTrigger.focus();
   };
-  locationDialog.close.forEach((button) => button.addEventListener('click', closeLocation));
+  locationDialog.close.forEach((button) => on(button, 'click', closeLocation));
   locationDialog.close[0]!.tabIndex = -1;
   for (const [button, value] of [
     [automaticChoice, 'browser-default'],
     [askChoice, 'ask'],
   ] as const) {
-    button.addEventListener('click', () => {
+    on(button, 'click', () => {
       if (session.busy || directoryOpening) return;
       saveLocation.value = value;
       saveLocation.dispatchEvent(new Event('change'));
       closeLocation();
     });
   }
-  locationTrigger.addEventListener('click', () => {
+  on(locationTrigger, 'click', () => {
     locationEditor.hidden = !locationEditor.hidden;
     locationTrigger.setAttribute('aria-expanded', String(!locationEditor.hidden));
     updateMediaLocationLayout(locationEditor);
     if (!locationEditor.hidden)
       locationDialog.choices.find((c) => !c.hasAttribute('data-step-hidden'))?.focus();
   });
-  locationEditor.addEventListener('keydown', (event) => {
+  on(locationEditor, 'keydown', (event) => {
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -392,7 +429,7 @@ export function renderYouTubeTaskControls(
   const summary = details.querySelector('summary')!;
   const text = details.querySelector('pre')!;
   text.removeAttribute('data-role');
-  details.addEventListener('toggle', () => {
+  on(details, 'toggle', () => {
     summary.textContent = details.open ? uiText('E1134') : uiText('E1135');
     paint();
   });
@@ -452,7 +489,7 @@ export function renderYouTubeTaskControls(
   const send = options.send ?? (async (message: UiRequest) => chrome.runtime.sendMessage(message));
   const tab = options.tabId === undefined ? {} : { tabId: options.tabId };
   async function prepareDockCapability() {
-    if (!dockPermissionUi || capabilityPending || session.busy || !block.isConnected) return;
+    if (!dockPermissionUi || capabilityPending || session.busy || !currentView()) return;
     capabilityPending = true;
     capabilityFailed = false;
     try {
@@ -465,11 +502,13 @@ export function renderYouTubeTaskControls(
         response.data.expiresAt <= Date.now()
       )
         throw new Error('CAPABILITY_UNAVAILABLE');
-      if (!block.isConnected) return;
+      if (!currentView()) return;
       dockCapability = response.data;
       const token = dockCapability.token;
-      setTimeout(() => {
-        if (!block.isConnected || dockCapability?.token !== token) return;
+      clearTimeout(capabilityTimer);
+      capabilityTimer = setTimeout(() => {
+        capabilityTimer = undefined;
+        if (!currentView() || dockCapability?.token !== token) return;
         dockCapability = undefined;
         paint();
       }, 60_000);
@@ -477,13 +516,14 @@ export function renderYouTubeTaskControls(
       capabilityFailed = true;
     } finally {
       capabilityPending = false;
-      if (block.isConnected) paint();
+      if (currentView()) paint();
     }
   }
-  capabilityRetry.addEventListener('click', () => {
+  on(capabilityRetry, 'click', () => {
     void prepareDockCapability();
   });
   const paint = () => {
+    if (disposed) return;
     updateLocalizedMarkup(block);
     cancel.textContent = uiText('E0101');
     recheck.textContent = uiText('E1727');
@@ -598,7 +638,7 @@ export function renderYouTubeTaskControls(
         return uiText('E0707');
       },
       preparing: snapshot?.preparationStage
-        ? youtubePreparationStages[snapshot.preparationStage]
+        ? displayLabel(youtubePreparationStages, snapshot.preparationStage, uiText('E1743'))
         : uiText('E1743'),
       get saving() {
         return uiText('E0712');
@@ -632,13 +672,13 @@ export function renderYouTubeTaskControls(
     status.textContent =
       session.notice ??
       (snapshot
-        ? `${snapshot.state === 'complete' ? completion : stages[snapshot.state]}${snapshot.error ? `。${errors[snapshot.error] ?? uiText('E1748')}` : ''}${snapshot.cleanupPending && ['failed', 'complete', 'canceled'].includes(snapshot.state) ? uiText('E1749') : ''}`
+        ? `${snapshot.state === 'complete' ? completion : displayLabel(stages, snapshot.state, uiText('E0624'))}${snapshot.error ? `。${displayLabel(errors, snapshot.error, uiText('E1748'))}` : ''}${snapshot.cleanupPending && ['failed', 'complete', 'canceled'].includes(snapshot.state) ? uiText('E1749') : ''}`
         : supported || separateSupported
           ? uiText('E1750')
           : uiText('E1751'));
     // Selection validation is shown once by the owning selector above this status.
     if (snapshot?.state === 'preparing' && (snapshot.formatAttempt ?? 1) > 1)
-      status.textContent = `${uiText('download.trying', { current: snapshot.formatAttempt, total: snapshot.formatTotal ?? snapshot.formatAttempt })} ${status.textContent}`;
+      status.textContent = `${uiText('download.trying', { current: displayCount(snapshot.formatAttempt), total: displayCount(snapshot.formatTotal ?? snapshot.formatAttempt) })} ${status.textContent}`;
     status.hidden = !!options.sharedActions && !snapshot && !session.notice;
     const attention =
       snapshot?.error ||
@@ -682,7 +722,7 @@ export function renderYouTubeTaskControls(
       if (headingText) headingText.textContent = downloading ? uiText('E1755') : '';
       taskProgress.querySelector('[data-role="merge-progress-label"]')!.textContent = downloading
         ? uiText('E1757', { p1: formatTaskBytes(snapshot.readBytes) })
-        : stages[snapshot.state];
+        : displayLabel(stages, snapshot.state, uiText('E0624'));
     }
     const stateDot = taskProgress.querySelector<HTMLElement>('[data-role="merge-state"]')!;
     if (!snapshot && session.busy) {
@@ -701,12 +741,15 @@ export function renderYouTubeTaskControls(
             : 'idle';
     stateDot.setAttribute(
       'aria-label',
-      snapshot && !previousCompletion ? stages[snapshot.state] : uiText('E0503'),
+      snapshot && !previousCompletion
+        ? displayLabel(stages, snapshot.state, uiText('E0624'))
+        : uiText('E0503'),
     );
     stateDot.title = stateDot.getAttribute('aria-label')!;
     const stateLabel = taskProgress.querySelector<HTMLElement>('[data-role="merge-state-label"]')!;
     stateLabel.hidden = !snapshot || previousCompletion;
-    stateLabel.textContent = snapshot && !previousCompletion ? stages[snapshot.state] : '';
+    stateLabel.textContent =
+      snapshot && !previousCompletion ? displayLabel(stages, snapshot.state, uiText('E0624')) : '';
     details.hidden = false;
     text.textContent = snapshot
       ? [
@@ -714,8 +757,8 @@ export function renderYouTubeTaskControls(
           ...((snapshot.formatAttempt ?? 1) > 1
             ? [
                 uiText('download.attempt', {
-                  current: snapshot.formatAttempt,
-                  total: snapshot.formatTotal ?? snapshot.formatAttempt,
+                  current: displayCount(snapshot.formatAttempt),
+                  total: displayCount(snapshot.formatTotal ?? snapshot.formatAttempt),
                 }),
                 ...(snapshot.selection && options.describeSelection
                   ? [options.describeSelection(snapshot.selection)]
@@ -742,7 +785,7 @@ export function renderYouTubeTaskControls(
           ...(snapshot.error ? [uiText('E1677', { p1: snapshot.error })] : []),
           ...snapshot.files.map(
             (file) =>
-              `${
+              `${displayLabel(
                 {
                   get merged() {
                     return uiText('E0040');
@@ -753,8 +796,10 @@ export function renderYouTubeTaskControls(
                   get audio() {
                     return uiText('E0022');
                   },
-                }[file.kind]
-              }：${
+                },
+                file.kind,
+                uiText('E1680'),
+              )}：${displayLabel(
                 {
                   get saving() {
                     return uiText('E1145');
@@ -765,8 +810,10 @@ export function renderYouTubeTaskControls(
                   get interrupted() {
                     return uiText('E1664');
                   },
-                }[file.state]
-              } · ${file.savedBytes === undefined ? uiText('E1761') : uiText('E1762', { p1: formatTaskBytes(file.savedBytes) })} / ${formatTaskBytes(file.size)}`,
+                },
+                file.state,
+                uiText('E0624'),
+              )} · ${file.savedBytes === undefined ? uiText('E1761') : uiText('E1762', { p1: formatTaskBytes(file.savedBytes) })} / ${formatTaskBytes(file.size)}`,
           ),
           ...(snapshot.saveLocation === 'ask'
             ? uiText('E1763')
@@ -793,25 +840,34 @@ export function renderYouTubeTaskControls(
       return;
     }
     session.snapshot = snapshot;
+    session.revision++;
     delete session.notice;
     session.busy = !terminal(snapshot);
   };
   const poll = async () => {
-    if (polling || !session.busy || !session.jobId) return;
+    if (polling || !currentView() || !session.busy || !session.jobId) return;
     polling = true;
     const confirmationDeadline = Date.now() + 60_000;
     try {
-      while (session.busy && block.isConnected) {
+      while (session.busy && currentView()) {
         if (Date.now() >= confirmationDeadline && (!session.snapshot || session.notice)) {
           lookupFailed = true;
           session.notice = uiText('E1766');
           paint();
           break;
         }
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-        if (!block.isConnected || !session.busy) break;
+        await new Promise<void>((resolve) => {
+          wakePoll = resolve;
+          pollTimer = setTimeout(() => {
+            pollTimer = undefined;
+            wakePoll = undefined;
+            resolve();
+          }, 1000);
+        });
+        if (!currentView() || !session.busy) break;
         const jobId: string = session.jobId!;
         const generation = queryGeneration;
+        const revision = session.revision;
         try {
           const result = await send({
             type: 'GET_YOUTUBE_DOWNLOAD',
@@ -819,6 +875,8 @@ export function renderYouTubeTaskControls(
             ...tab,
           });
           if (
+            !currentView() ||
+            session.revision !== revision ||
             session.jobId !== jobId ||
             terminal(session.snapshot) ||
             generation !== queryGeneration
@@ -828,19 +886,21 @@ export function renderYouTubeTaskControls(
           else session.notice = uiText('E1767');
         } catch {
           if (
+            currentView() &&
+            session.revision === revision &&
             session.jobId === jobId &&
             !terminal(session.snapshot) &&
             generation === queryGeneration
           )
             session.notice = uiText('E1768');
         }
-        paint();
+        if (currentView()) paint();
       }
     } finally {
       polling = false;
     }
   };
-  saveLocation.addEventListener('change', () => {
+  on(saveLocation, 'change', () => {
     if (session.busy || locationSaving) return;
     locationTouched = true;
     locationRestoring = false;
@@ -858,15 +918,18 @@ export function renderYouTubeTaskControls(
         saveLocation.value === 'ask' ? 'ask' : 'automatic',
       )
         .then(() => {
+          if (!currentView()) return;
           locationConfirmationRequired = false;
           session.notice = '';
         })
         .catch(() => {
-          session.notice = uiText('E1770');
+          if (!currentView()) return;
+          // A legacy/uncertain candidate is not permission to overwrite it.
+          session.notice = `${uiText('E1770')} 请先在设置中确认候选或检查恢复状态，再重新打开任务。`;
         })
         .finally(() => {
           locationSaving = false;
-          paint();
+          if (currentView()) paint();
         });
     }
     directoryDraft = undefined;
@@ -879,7 +942,7 @@ export function renderYouTubeTaskControls(
     ready: boolean,
     disabled: boolean,
   ) => {
-    if (options.isSourceRefreshing?.()) return;
+    if (!currentView() || options.isSourceRefreshing?.()) return;
     if (restoring || session.busy || !chosenSelection || !ready || disabled) return;
     if (locationConfirmationRequired || saveLocation.value === 'custom') {
       if (locationEditor.hidden) locationTrigger.click();
@@ -892,6 +955,9 @@ export function renderYouTubeTaskControls(
     }
     const permissionToken = dockCapability?.token;
     dockCapability = undefined;
+    clearTimeout(capabilityTimer);
+    capabilityTimer = undefined;
+    session.revision++;
     session.busy = true;
     details.open = false;
     delete session.snapshot;
@@ -930,12 +996,21 @@ export function renderYouTubeTaskControls(
         if (session.jobId !== jobId || terminal(session.snapshot)) return;
         if (result.ok) accept(result.data);
         else {
+          const notAdmitted =
+            result.error === 'TASK_OWNER_NOT_READY' || result.error === 'SELECTION_INVALID';
           const safeDockFailure =
+            notAdmitted ||
             result.error === '未允许访问 YouTube 视频来源，下载未开始。' ||
             result.error === '本次授权入口已失效，请重新打开面板后重试。';
           session.busy = dockPermissionUi && !safeDockFailure;
-          session.notice =
-            extensionPermissionUi || dockPermissionUi ? result.error : uiText('E1773');
+          if (notAdmitted) {
+            // The trusted entry rejected before reserving a task. There is
+            // nothing to cancel or poll; a later explicit click gets a new ID.
+            delete session.jobId;
+            session.notice = displayLabel(errors, result.error, uiText('E1773'));
+          } else
+            session.notice =
+              extensionPermissionUi || dockPermissionUi ? result.error : uiText('E1773');
         }
       })
       .catch(() => {
@@ -948,13 +1023,14 @@ export function renderYouTubeTaskControls(
         void poll();
       });
   };
-  start.addEventListener('click', () => startDownload(selection, supported, start.disabled));
-  separate.addEventListener('click', () =>
+  on(start, 'click', () => startDownload(selection, supported, start.disabled));
+  on(separate, 'click', () =>
     startDownload(separateSelection, separateSupported, separate.disabled),
   );
-  cancel.addEventListener('click', () => {
+  on(cancel, 'click', () => {
     if (!session.jobId || !session.busy || cancel.disabled) return;
     cancel.disabled = true;
+    session.revision++;
     const jobId = session.jobId;
     void send({ type: 'CANCEL_YOUTUBE_DOWNLOAD', jobId, ...tab })
       .then((result) => {
@@ -970,19 +1046,21 @@ export function renderYouTubeTaskControls(
         void poll();
       });
   });
-  settings.addEventListener('click', () => {
+  on(settings, 'click', () => {
     const open =
       location.protocol === 'chrome-extension:'
         ? import('../settings-frame').then((module) => module.openLocalSettings('permissions'))
         : send({ type: 'OPEN_YOUTUBE_PERMISSIONS', ...tab });
     void open.catch(() => {
+      if (!currentView()) return;
       session.notice = uiText('E1776');
       paint();
     });
   });
-  recheck.addEventListener('click', () => {
+  on(recheck, 'click', () => {
     if (checking || !session.jobId || recheck.hidden) return;
     checking = true;
+    session.revision++;
     const jobId = session.jobId;
     paint();
     void send({ type: 'RECHECK_YOUTUBE_DOWNLOAD', jobId, ...tab })
@@ -1005,12 +1083,13 @@ export function renderYouTubeTaskControls(
     [retry, 'RETRY_YOUTUBE_SAVE'],
     [discard, 'DISCARD_YOUTUBE_SAVE'],
   ] as const) {
-    button.addEventListener('click', () => {
+    on(button, 'click', () => {
       if (saveActionPending || !session.jobId || !session.snapshot?.retryAvailable) return;
       saveActionPending = true;
       const jobId = session.jobId;
       // Invalidate older queries, but do not invent a successful retry before acknowledgement.
       queryGeneration++;
+      session.revision++;
       paint();
       void send({ type, jobId, ...tab })
         .then((result) => {
@@ -1028,7 +1107,7 @@ export function renderYouTubeTaskControls(
         });
     });
   }
-  copy.addEventListener('click', () => {
+  on(copy, 'click', () => {
     if (!session.snapshot || copy.disabled) return;
     const diagnostic = formatYouTubeTaskDiagnostics(session.snapshot);
     copy.disabled = true;
@@ -1038,9 +1117,11 @@ export function renderYouTubeTaskControls(
     void Promise.resolve()
       .then(() => write(diagnostic))
       .then(() => {
+        if (!currentView()) return;
         copyStatus.textContent = uiText('E1780');
       })
       .catch(() => {
+        if (!currentView()) return;
         copyStatus.textContent = uiText('E1781');
       })
       .finally(() => {
@@ -1048,9 +1129,9 @@ export function renderYouTubeTaskControls(
       });
   });
   paint();
-  subscribeViewLanguage(block, paint);
+  const dispose = subscribeViewLanguage(block, paint, retire);
   const restoreCurrentTask = () => {
-    if (lookupPending || !host.contains(block)) return;
+    if (lookupPending || !currentView()) return;
     if (!restoring) {
       lookupFailed = false;
       session.notice = uiText('E1782');
@@ -1059,12 +1140,20 @@ export function renderYouTubeTaskControls(
       return;
     }
     lookupPending = true;
+    const revision = session.revision;
     session.notice = uiText('E1783');
     paint();
     void send({ type: 'GET_CURRENT_YOUTUBE_DOWNLOAD', ...tab })
       .then((result) => {
-        if (!host.contains(block)) return;
+        if (!currentView()) return;
+        if (session.revision !== revision) {
+          restoring = false;
+          lookupFailed = false;
+          return;
+        }
         if (!result.ok) throw new Error('TASK_LOOKUP_FAILED');
+        // Empty discovery is authoritative too: an older read must not resurrect a task.
+        session.revision++;
         if (result.data) {
           if (result.data.videoId !== videoId) throw new Error('TASK_LOOKUP_MISMATCH');
           session.jobId = result.data.jobId;
@@ -1080,26 +1169,27 @@ export function renderYouTubeTaskControls(
         lookupFailed = false;
       })
       .catch(() => {
-        if (!host.contains(block)) return;
+        if (!currentView()) return;
+        if (session.revision !== revision) {
+          restoring = false;
+          lookupFailed = false;
+          return;
+        }
         lookupFailed = true;
         session.notice = uiText('E1785');
       })
       .finally(() => {
         lookupPending = false;
-        if (!host.contains(block)) return;
+        if (!currentView()) return;
         paint();
         void poll();
       });
   };
-  lookupRetry.addEventListener('click', restoreCurrentTask);
+  on(lookupRetry, 'click', restoreCurrentTask);
   void (async () => {
-    const [policy, previous] = await Promise.all([
-      getMergeDownloadPathPolicy('https://www.youtube.com/'),
-      getLastVideoDirectory(),
-    ]);
-    if (!block.isConnected || locationTouched) return;
+    const policy = await getMergeDownloadPathPolicy('https://www.youtube.com/');
+    if (!currentView() || locationTouched) return;
     locationRestoring = false;
-    rememberedDirectoryName = previous?.name;
     saveLocation.value = policy.mode === 'automatic' ? 'browser-default' : policy.mode;
     if (policy.mode === 'custom') {
       locationConfirmationRequired = true;
@@ -1109,19 +1199,24 @@ export function renderYouTubeTaskControls(
     }
     paint();
   })().catch(() => {
-    if (!locationRestoring || locationTouched || !block.isConnected) return;
+    if (!locationRestoring || locationTouched || !currentView()) return;
     session.notice = uiText('E1787');
     paint();
   });
   queueMicrotask(restoreCurrentTask);
   return {
-    refresh: paint,
+    dispose,
+    refresh: () => {
+      if (currentView()) paint();
+    },
     selectSeparate: (value, ready) => {
+      if (disposed) return;
       separateSelection = value;
       separateSupported = ready;
       paint();
     },
     select: (value, ready) => {
+      if (disposed) return;
       selection = value;
       supported = ready;
       paint();

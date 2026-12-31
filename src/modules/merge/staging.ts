@@ -1,4 +1,5 @@
 import { mergeError, MergeError, normalizeMergeError } from './errors';
+import { rangeValidator } from './range-source';
 import { createTimedMergeFetch, checkMergeAborted, withMergeDeadline } from './runtime-control';
 import type {
   MergeSourceLocation,
@@ -42,7 +43,7 @@ export interface StagedMergeInputs {
   videoBlob: Blob;
   audioBlob: Blob;
   readBytes: number;
-  cleanup(): Promise<void>;
+  cleanup(): Promise<'done' | undefined>;
 }
 
 interface TrackDownloadState {
@@ -303,6 +304,13 @@ export async function resolveMergeRequestSources(
   request: SeparateTrackMergeRequest,
   options: Pick<StageMergeInputsOptions, 'fetchFn' | 'signal'> = {},
 ): Promise<ResolvedMergeRequestSources> {
+  return resolveAdmittedSources(structuredClone(request), { ...options });
+}
+
+async function resolveAdmittedSources(
+  request: SeparateTrackMergeRequest,
+  options: Pick<StageMergeInputsOptions, 'fetchFn' | 'signal'>,
+): Promise<ResolvedMergeRequestSources> {
   if (request.drmSignals && request.drmSignals.length > 0) {
     throw mergeError(
       'DRM_PROTECTED',
@@ -326,10 +334,27 @@ export async function resolveMergeRequestSources(
       },
     );
   }
-  const [video, audio] = await Promise.all([
-    selectSource(request.video, options),
-    selectSource(request.audio, options),
-  ]);
+  // Both tracks must qualify. A failed mirror can still recover inside
+  // selectSource, but a terminal failure must retire the other probe too.
+  const caller = options.signal;
+  throwIfAborted(caller);
+  const pair = new AbortController();
+  const relay = () => pair.abort(caller?.reason);
+  caller?.addEventListener('abort', relay, { once: true });
+  const scoped = { ...options, signal: pair.signal };
+  const probes = [selectSource(request.video, scoped), selectSource(request.audio, scoped)] as const;
+  let video: SelectedSource;
+  let audio: SelectedSource;
+  try {
+    [video, audio] = await Promise.all(probes);
+    throwIfAborted(caller);
+  } catch (error) {
+    pair.abort(error);
+    await Promise.allSettled(probes);
+    throw error;
+  } finally {
+    caller?.removeEventListener('abort', relay);
+  }
   // Dolby Vision needs the complete, source-ordered ISO-BMFF file before we can
   // prove that the original sample entry and every DV metadata box survived
   // packet-copy. A range-capable origin is useful for ordinary probing, but it
@@ -347,22 +372,51 @@ function throwIfAborted(signal?: AbortSignal): void {
   checkMergeAborted(signal);
 }
 
+async function openStagingWritable(
+  handle: StagingFileHandle,
+  signal?: AbortSignal,
+): Promise<StagingWritable> {
+  throwIfAborted(signal);
+  const opening = handle.createWritable({ keepExistingData: false });
+  try {
+    const writable = await withMergeDeadline(opening, {
+      ...(signal ? { signal } : {}),
+      stage: 'storage',
+    });
+    throwIfAborted(signal);
+    return writable;
+  } catch (error) {
+    // Opening can still acquire a writer after the deadline.
+    await opening.then((late) => late.abort?.(error)).catch(() => undefined);
+    throw error;
+  }
+}
+
+function createStagingAbort(writable: StagingWritable): (reason: unknown) => Promise<void> {
+  let aborting: Promise<void> | undefined;
+  return (reason) =>
+    (aborting ??= Promise.resolve().then(() => writable.abort?.(reason)).catch(() => undefined));
+}
+
+function trackStorageFailure(error: unknown): MergeError {
+  const failure = normalizeMergeError(error);
+  if (failure.detail.stage === 'storage' || failure.detail.code === 'CANCELLED') return failure;
+  return mergeError('OUTPUT_WRITE_FAILED', '无法写入浏览器磁盘缓存。', {
+    stage: 'storage', retryable: true, cause: error,
+  });
+}
+
 /** A deadline requests abort; only the original operation settling releases its OPFS owner. */
 async function ownedStagingOperation<T>(
-  operation: Promise<T>,
-  writable: StagingWritable,
+  start: () => Promise<T>,
+  stop: (reason: unknown) => Promise<void>,
   signal?: AbortSignal,
+  trackStorage = false,
 ): Promise<T> {
-  let aborting: Promise<void> | undefined;
-  const stop = (reason: unknown) => {
-    if (aborting) return;
-    try {
-      aborting = Promise.resolve(writable.abort?.(reason)).catch(() => undefined);
-    } catch {
-      aborting = Promise.resolve();
-    }
-  };
+  let operation: Promise<T> | undefined;
   try {
+    throwIfAborted(signal);
+    operation = start();
     const result = await withMergeDeadline(operation, {
       ...(signal ? { signal } : {}),
       stage: 'storage',
@@ -371,10 +425,13 @@ async function ownedStagingOperation<T>(
     throwIfAborted(signal);
     return result;
   } catch (error) {
-    stop(error);
     // Native writes/close can ignore abort. Do not clean/reuse the input file
     // while such an operation still owns it; the host may force-stop a worker.
-    await Promise.allSettled([operation, aborting]);
+    await Promise.allSettled([operation, stop(error)]);
+    if (trackStorage) {
+      throwIfAborted(signal);
+      throw trackStorageFailure(error);
+    }
     throw error;
   }
 }
@@ -382,14 +439,40 @@ async function ownedStagingOperation<T>(
 async function writeResponseBody(
   response: Response,
   writable: StagingWritable,
+  stop: (reason: unknown) => Promise<void>,
   signal: AbortSignal | undefined,
   onChunk: (bytes: number) => void,
+  bounds: { responseBytes: number | null; totalBytes: number | null; offset: number },
 ): Promise<number> {
   let written = 0;
+  const bodyFailure = (error: unknown): never => {
+    if (signal?.aborted) throw normalizeMergeError(signal.reason);
+    const failure = normalizeMergeError(error);
+    if (failure.detail.code === 'CANCELLED' || failure.detail.stage) throw failure;
+    throw mergeError('NETWORK_FAILED', '下载连接中断，请重新下载。', {
+      stage: 'source-body', retryable: true, cause: error,
+    });
+  };
+  const admitChunk = (bytes: number): void => {
+    if (
+      !Number.isSafeInteger(written + bytes) ||
+      !Number.isSafeInteger(bounds.offset + written + bytes) ||
+      (bounds.responseBytes != null && bytes > bounds.responseBytes - written) ||
+      (bounds.totalBytes != null && bytes > bounds.totalBytes - bounds.offset - written)
+    ) {
+      throw mergeError('RANGE_RESPONSE_INVALID', '媒体响应超过声明的字节范围，已停止暂存。', {
+        retryable: true,
+        canDownloadSeparately: true,
+        reason: 'RANGE_INVALID',
+        stage: 'source-body',
+      });
+    }
+  };
   if (!response.body) {
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bytes = new Uint8Array(await response.arrayBuffer().catch(bodyFailure));
     throwIfAborted(signal);
-    await ownedStagingOperation(writable.write(bytes), writable, signal);
+    admitChunk(bytes.byteLength);
+    await ownedStagingOperation(() => writable.write(bytes), stop, signal, true);
     onChunk(bytes.byteLength);
     return bytes.byteLength;
   }
@@ -398,10 +481,18 @@ async function writeResponseBody(
   try {
     while (true) {
       throwIfAborted(signal);
-      const next = await reader.read();
+      let next: Awaited<ReturnType<typeof reader.read>>;
+      try {
+        next = await reader.read();
+      } catch (error) {
+        return bodyFailure(error);
+      }
       if (next.done) break;
       if (next.value.byteLength === 0) continue;
-      await ownedStagingOperation(writable.write(next.value), writable, signal);
+      // Reject overflow before OPFS persistence; a progressing response may
+      // otherwise keep consuming storage indefinitely without reaching EOF.
+      admitChunk(next.value.byteLength);
+      await ownedStagingOperation(() => writable.write(next.value), stop, signal, true);
       written += next.value.byteLength;
       onChunk(next.value.byteLength);
     }
@@ -423,20 +514,11 @@ async function downloadTrackAttempt(
   sequentialOnly = false,
 ): Promise<File> {
   const fetchFn = createTimedMergeFetch(options.fetchFn ?? fetch, options.signal);
-  throwIfAborted(options.signal);
-  // Retain ownership of the native operation: a deadline cannot cancel OPFS.
-  // Do not report this task settled until a late writer has been released.
-  const opening = handle.createWritable({ keepExistingData: false });
-  let writable: StagingWritable;
-  try {
-    writable = await withMergeDeadline(opening, {
-      ...(options.signal ? { signal: options.signal } : {}),
-      stage: 'storage',
-    });
-  } catch (error) {
-    await opening.then((late) => late.abort?.(error)).catch(() => undefined);
-    throw error;
-  }
+  const writable = await openStagingWritable(handle, options.signal).catch((error: unknown) => {
+    throwIfAborted(options.signal);
+    throw trackStorageFailure(error);
+  });
+  const stop = createStagingAbort(writable);
   let offset = 0;
   let responses = 0;
   let declaredTotal: number | undefined;
@@ -466,9 +548,11 @@ async function downloadTrackAttempt(
         });
       } catch (error) {
         throwIfAborted(options.signal);
-        if (error instanceof MergeError) throw error;
         if (error instanceof DOMException && error.name === 'AbortError') throw error;
-        throw mergeError('NETWORK_FAILED', '媒体来源连接中断，正在尝试同轨镜像。', {
+        const failure = normalizeMergeError(error);
+        if (failure.detail.code === 'CANCELLED' || failure.detail.stage) throw failure;
+        throw mergeError('NETWORK_FAILED', '下载连接中断，请重新下载。', {
+          stage: 'source-headers',
           retryable: true,
           canDownloadSeparately: true,
           cause: error,
@@ -477,6 +561,10 @@ async function downloadTrackAttempt(
       if (!response.ok) {
         void response.body?.cancel().catch(() => undefined);
         throw mergeError('NETWORK_FAILED', `媒体来源下载失败（HTTP ${response.status}）。`, {
+          stage: 'source-headers',
+          // httpStatus=403 is reserved for all-source selection evidence.
+          network: { readMode: sequentialOnly ? 'sequential' : 'range',
+            requestStart: offset, responseStatus: response.status },
           retryable: true,
           canDownloadSeparately: true,
         });
@@ -486,10 +574,7 @@ async function downloadTrackAttempt(
       const lengthHeader = response.headers.get('content-length');
       const declaredLength = parsePositiveInteger(lengthHeader);
       const etag = response.headers.get('etag');
-      const currentValidator =
-        etag && !etag.startsWith('W/')
-          ? etag
-          : (response.headers.get('last-modified') ?? undefined);
+      const currentValidator = rangeValidator(etag, response.headers.get('last-modified'));
       if (response.status === 206) {
         if (
           !range ||
@@ -552,13 +637,25 @@ async function downloadTrackAttempt(
       };
       reportProgress(true);
 
-      const written = await writeResponseBody(response, writable, options.signal, (bytes) => {
-        offset += bytes;
-        state.readBytes += bytes;
-        reportProgress();
-      });
+      const written = await writeResponseBody(
+        response,
+        writable,
+        stop,
+        options.signal,
+        (bytes) => {
+          offset += bytes;
+          state.readBytes += bytes;
+          reportProgress();
+        },
+        {
+          responseBytes: range ? range.end - range.start + 1 : declaredLength,
+          totalBytes: state.totalBytes,
+          offset,
+        },
+      );
       if (written === 0 && (state.totalBytes == null || offset < state.totalBytes)) {
         throw mergeError('NETWORK_FAILED', '媒体来源提前结束，未获得完整文件。', {
+          stage: 'source-body',
           retryable: true,
           canDownloadSeparately: true,
         });
@@ -577,13 +674,14 @@ async function downloadTrackAttempt(
     if (state.totalBytes == null) state.totalBytes = state.readBytes;
     if (state.totalBytes !== state.readBytes) {
       throw mergeError('NETWORK_FAILED', '媒体来源大小校验失败，未进入合并阶段。', {
+        stage: 'source-body',
         retryable: true,
         canDownloadSeparately: true,
       });
     }
     reportProgress(true);
-    await ownedStagingOperation(writable.close(), writable, options.signal);
-    const file = await ownedStagingOperation(handle.getFile(), writable, options.signal);
+    await ownedStagingOperation(() => writable.close(), stop, options.signal, true);
+    const file = await ownedStagingOperation(() => handle.getFile(), stop, options.signal, true);
     throwIfAborted(options.signal);
     if (file.size !== state.readBytes || file.size <= 0) {
       throw mergeError('OUTPUT_WRITE_FAILED', '磁盘暂存大小与已读取字节不一致，未进入合并阶段。', {
@@ -595,7 +693,7 @@ async function downloadTrackAttempt(
     reportProgress(true);
     return file;
   } catch (error) {
-    await writable.abort?.(error).catch(() => undefined);
+    await stop(error);
     if (error instanceof DOMException && error.name === 'AbortError') throw error;
     throw normalizeMergeError(error);
   }
@@ -614,18 +712,25 @@ async function downloadTrack(
   let lastError: unknown;
 
   let sequentialRestarted = false;
+  const checkRetry = (error: unknown) => {
+    if (options.signal?.aborted) throw normalizeMergeError(options.signal.reason);
+    if (error instanceof DOMException && error.name === 'AbortError') throw error;
+    const failure = normalizeMergeError(error);
+    if (failure.detail.stage === 'storage' || failure.detail.code === 'CANCELLED') throw failure;
+    return failure;
+  };
 
   for (const candidate of attempts) {
     throwIfAborted(options.signal);
     state.readBytes = 0;
     state.totalBytes = null;
     state.complete = false;
+    delete state.network;
     reportProgress(true);
     try {
       return await downloadTrackAttempt(candidate, handle, state, options, reportProgress);
     } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') throw error;
-      lastError = error;
+      lastError = checkRetry(error);
       if (
         !sequentialRestarted &&
         error instanceof MergeError &&
@@ -648,8 +753,7 @@ async function downloadTrack(
             true,
           );
         } catch (restartError) {
-          throwIfAborted(options.signal);
-          lastError = restartError;
+          lastError = checkRetry(restartError);
         }
       }
     }
@@ -687,13 +791,21 @@ function parseStagedDescriptor(value: unknown): StagedMergeInputDescriptor | nul
 async function readStagedDescriptor(
   root: MergeStagingDirectory,
   jobId: string,
-): Promise<StagedMergeInputDescriptor | null> {
+  signal?: AbortSignal,
+): Promise<(StagedMergeInputDescriptor & { raw: string }) | null> {
   try {
+    throwIfAborted(signal);
     const handle = await root.getFileHandle(descriptorName(jobId));
+    throwIfAborted(signal);
     const file = await handle.getFile();
+    throwIfAborted(signal);
     if (file.size <= 0 || file.size > MAX_STAGING_DESCRIPTOR_BYTES) return null;
-    return parseStagedDescriptor(JSON.parse(await file.text()));
+    const raw = await file.text();
+    throwIfAborted(signal);
+    const descriptor = parseStagedDescriptor(JSON.parse(raw));
+    return descriptor ? { ...descriptor, raw } : null;
   } catch {
+    throwIfAborted(signal);
     return null;
   }
 }
@@ -702,16 +814,67 @@ async function writeStagedDescriptor(
   root: MergeStagingDirectory,
   jobId: string,
   descriptor: StagedMergeInputDescriptor,
-): Promise<void> {
-  const handle = await root.getFileHandle(descriptorName(jobId), { create: true });
-  const writable = await handle.createWritable({ keepExistingData: false });
-  try {
-    await writable.write(JSON.stringify(descriptor));
-    await writable.close();
-  } catch (error) {
-    await writable.abort?.(error).catch(() => undefined);
+  signal?: AbortSignal,
+): Promise<string> {
+  throwIfAborted(signal);
+  // Rewriting the same request with the same clock and sizes is a new owner.
+  const raw = JSON.stringify({ ...descriptor, writeId: crypto.randomUUID() });
+  const opening = root.getFileHandle(descriptorName(jobId), { create: true });
+  const handle = await withMergeDeadline(opening, {
+    ...(signal ? { signal } : {}),
+    stage: 'storage',
+  }).catch(async (error: unknown) => {
+    // A late file handle can still create the descriptor name.
+    await opening.catch(() => undefined);
     throw error;
-  }
+  });
+  const writable = await openStagingWritable(handle, signal);
+  const stop = createStagingAbort(writable);
+  await ownedStagingOperation(() => writable.write(raw), stop, signal);
+  await ownedStagingOperation(() => writable.close(), stop, signal);
+  return raw;
+}
+
+function stagingDescriptorChanged(): MergeError {
+  return mergeError('SOURCE_UNREADABLE', '暂存记录在处理期间发生变化，请重试。', {
+    stage: 'storage',
+    reason: 'STAGING_DESCRIPTOR_CHANGED',
+    retryable: true,
+    canDownloadSeparately: true,
+  });
+}
+
+function cleanupOwnedStagedInputs(
+  root: MergeStagingDirectory,
+  jobId: string,
+  raw: string,
+): StagedMergeInputs['cleanup'] {
+  let cleanup: ReturnType<StagedMergeInputs['cleanup']> | undefined;
+  return () => (cleanup ??= (async () => {
+    const current = await readStagedDescriptor(root, jobId);
+    if (current?.raw !== raw) throw stagingDescriptorChanged();
+    return releaseStagedInputs(root, jobId);
+  })());
+}
+
+async function releaseStagedInputs(root: MergeStagingDirectory, jobId: string): Promise<'done' | undefined> {
+  const removals = await Promise.allSettled(removeStagedMergeEntries(root, jobId, true));
+  // Let the host retry an unconfirmed removal as before.
+  return removals.every((result) => result.status === 'fulfilled') ? 'done' : undefined;
+}
+
+function removeStagedMergeEntries(
+  root: MergeStagingDirectory,
+  jobId: string,
+  strict: boolean,
+): Promise<void>[] {
+  return [...inputNames(jobId), descriptorName(jobId)].map(async (name) => {
+    try {
+      await root.removeEntry(name);
+    } catch (error) {
+      if (strict && !(error instanceof DOMException && error.name === 'NotFoundError')) throw error;
+    }
+  });
 }
 
 export async function cleanupStagedMergeInputs(
@@ -719,14 +882,7 @@ export async function cleanupStagedMergeInputs(
   jobId: string,
   options: { strict?: boolean } = {},
 ): Promise<void> {
-  await Promise.all(
-    [...inputNames(jobId), descriptorName(jobId)].map((name) =>
-      root.removeEntry(name).catch((error: unknown) => {
-        if (options.strict && !(error instanceof DOMException && error.name === 'NotFoundError'))
-          throw error;
-      }),
-    ),
-  );
+  await Promise.all(removeStagedMergeEntries(root, jobId, options.strict === true));
 }
 
 export interface ReuseStagedMergeInputsOptions {
@@ -744,6 +900,7 @@ export interface PageAssistedMergeStagingSession {
     bytes: Uint8Array,
   ): Promise<{ persistedBytes: number; trackBytes: number }>;
   commit(): Promise<StagedMergeInputs>;
+  requestStop(reason?: unknown): void;
   abort(reason?: unknown): Promise<void>;
 }
 
@@ -751,6 +908,31 @@ export interface BeginPageAssistedMergeStagingOptions {
   root: MergeStagingDirectory;
   now?: () => number;
   reuseTtlMs?: number;
+}
+
+/** Keep both native track operations owned through their actual settlement.
+ * Rollback may remove their files, so an early failure cannot release the pair. */
+async function settleStagingTrackPair<T>(
+  video: () => Promise<T>,
+  audio: () => Promise<T>,
+): Promise<[T, T]> {
+  let synchronousFailure: { reason: unknown } | undefined;
+  const start = (operation: () => Promise<T>): Promise<T> => {
+    try {
+      return operation();
+    } catch (reason) {
+      synchronousFailure ??= { reason };
+      return Promise.reject(reason);
+    }
+  };
+  const operations = [start(video), start(audio)] as const;
+  try {
+    return await Promise.all(operations);
+  } catch (reason) {
+    await Promise.allSettled(operations);
+    // Evaluation sees a synchronous throw before any promise rejection handler.
+    throw synchronousFailure ? synchronousFailure.reason : reason;
+  }
 }
 
 /**
@@ -763,6 +945,8 @@ export async function beginPageAssistedMergeStaging(
   jobId: string,
   options: BeginPageAssistedMergeStagingOptions,
 ): Promise<PageAssistedMergeStagingSession> {
+  // The session and its eventual cleanup always belong to the admitted root.
+  options = { ...options };
   if (request.drmSignals && request.drmSignals.length > 0) {
     throw mergeError(
       'DRM_PROTECTED',
@@ -785,52 +969,135 @@ export async function beginPageAssistedMergeStaging(
     throw new TypeError('缓存复用有效期必须是正数');
   }
 
-  await cleanupStagedMergeInputs(options.root, jobId);
+  // Canonicalize synchronously before the first await so caller mutation cannot
+  // change the descriptor identity after the request was admitted.
   const requestFingerprint = await mergeStagingRequestFingerprint(request);
+  await cleanupStagedMergeInputs(options.root, jobId);
   const [videoName, audioName] = inputNames(jobId);
-  const [videoHandle, audioHandle] = await Promise.all([
-    options.root.getFileHandle(videoName, { create: true }),
-    options.root.getFileHandle(audioName, { create: true }),
-  ]);
-  const [videoWritable, audioWritable] = await Promise.all([
-    videoHandle.createWritable({ keepExistingData: false }),
-    audioHandle.createWritable({ keepExistingData: false }),
-  ]);
+  let videoHandle: StagingFileHandle, audioHandle: StagingFileHandle;
+  let videoWritable: StagingWritable, audioWritable: StagingWritable;
+  let firstFailure: { reason: unknown } | undefined;
+  const acquire = <T>(operation: () => Promise<T>): Promise<T> =>
+    Promise.resolve()
+      .then(operation)
+      .catch((reason: unknown) => {
+        firstFailure ??= { reason };
+        throw reason;
+      });
+  try {
+    // Never release this owner while a sibling can still create a same-job file.
+    const handles = await Promise.allSettled([
+      acquire(() => options.root.getFileHandle(videoName, { create: true })),
+      acquire(() => options.root.getFileHandle(audioName, { create: true })),
+    ]);
+    if (handles[0].status === 'rejected' || handles[1].status === 'rejected')
+      throw firstFailure!.reason;
+    videoHandle = handles[0].value;
+    audioHandle = handles[1].value;
+    const writers = await Promise.allSettled([
+      acquire(() => videoHandle.createWritable({ keepExistingData: false })),
+      acquire(() => audioHandle.createWritable({ keepExistingData: false })),
+    ]);
+    if (writers[0].status === 'rejected' || writers[1].status === 'rejected') {
+      // All acquisitions are settled. Abort each successfully acquired writer,
+      // including late results and siblings of synchronous failures, before
+      // touching the private filenames. Cleanup failures cannot mask the cause.
+      await Promise.allSettled(
+        writers.map((writer) =>
+          Promise.resolve().then(() =>
+            writer.status === 'fulfilled' ? writer.value.abort?.(firstFailure!.reason) : undefined,
+          ),
+        ),
+      );
+      throw firstFailure!.reason;
+    }
+    videoWritable = writers[0].value;
+    audioWritable = writers[1].value;
+  } catch (error) {
+    await cleanupStagedMergeInputs(options.root, jobId);
+    throw error;
+  }
   const tracks = {
     video: {
       handle: videoHandle,
       writable: videoWritable,
+      stop: createStagingAbort(videoWritable),
       written: 0,
       total: null as number | null,
     },
     audio: {
       handle: audioHandle,
       writable: audioWritable,
+      stop: createStagingAbort(audioWritable),
       written: 0,
       total: null as number | null,
     },
   };
-  let terminal = false;
+  const controller = new AbortController();
+  const { signal } = controller;
+  let active: Promise<unknown> | undefined;
+  let cleanup: Promise<void> | undefined;
   let committed = false;
 
-  const abort = async (reason?: unknown): Promise<void> => {
-    if (terminal && !committed) return;
-    terminal = true;
-    await Promise.allSettled([
-      tracks.video.writable.abort?.(reason),
-      tracks.audio.writable.abort?.(reason),
-    ]);
-    await cleanupStagedMergeInputs(options.root, jobId);
+  const requestStop = (reason?: unknown): void => {
+    controller.abort(reason);
+    void tracks.video.stop(signal.reason);
+    void tracks.audio.stop(signal.reason);
+  };
+  const abort = (reason?: unknown): Promise<void> => {
+    requestStop(reason);
+    // Join the actual work, excluding its error handler, which can call abort.
+    return (cleanup ??= Promise.allSettled([
+      active,
+      tracks.video.stop(signal.reason),
+      tracks.audio.stop(signal.reason),
+    ]).then(() => cleanupStagedMergeInputs(options.root, jobId)));
+  };
+  const run = async <T>(work: () => Promise<T>): Promise<T> => {
+    if (signal.aborted) throw normalizeMergeError(signal.reason);
+    if (committed || active) throw new Error('页面辅助缓存会话无法接收新的操作。');
+    const { promise: pending, resolve, reject } = Promise.withResolvers<T>();
+    active = pending;
+    // Capture append input synchronously, after publishing native ownership.
+    try {
+      resolve(work());
+    } catch (error) {
+      reject(error);
+    }
+    try {
+      const value = await pending;
+      throwIfAborted(signal);
+      return value;
+    } catch (error) {
+      await abort(error);
+      throw normalizeMergeError(error);
+    } finally {
+      if (active === pending) active = undefined;
+    }
+  };
+  const settlePair = async <T>(video: () => Promise<T>, audio: () => Promise<T>): Promise<[T, T]> => {
+    const admit = (work: () => Promise<T>) => () => {
+      throwIfAborted(signal);
+      return work();
+    };
+    const operation = settleStagingTrackPair(admit(video), admit(audio));
+    try {
+      const value = await withMergeDeadline(operation, { signal, stage: 'storage', onStop: requestStop });
+      throwIfAborted(signal);
+      return value;
+    } catch (error) {
+      await operation.catch(() => undefined);
+      throw error;
+    }
   };
 
-  const append: PageAssistedMergeStagingSession['append'] = async (
+  const append: PageAssistedMergeStagingSession['append'] = (
     track,
     offset,
     totalBytes,
     bytes,
-  ) => {
-    try {
-      if (terminal) throw new Error('页面辅助缓存会话已经结束。');
+  ) =>
+    run(async () => {
       const state = tracks[track];
       if (
         !Number.isSafeInteger(offset) ||
@@ -853,22 +1120,24 @@ export async function beginPageAssistedMergeStaging(
         );
       }
       state.total ??= totalBytes;
-      const stableBytes = bytes.buffer.slice(
-        bytes.byteOffset,
-        bytes.byteOffset + bytes.byteLength,
-      ) as ArrayBuffer;
-      await state.writable.write(stableBytes);
-      state.written += bytes.byteLength;
-      return { persistedBytes: bytes.byteLength, trackBytes: state.written };
-    } catch (error) {
-      await abort(error);
-      throw normalizeMergeError(error);
-    }
-  };
+      // The caller may transfer or resize the original view while OPFS writes.
+      // Account for exactly the private copy dispatched to this writer.
+      const stableBytes = new Uint8Array(bytes).buffer;
+      const persistedBytes = stableBytes.byteLength;
+      await ownedStagingOperation(
+        () => state.writable.write(stableBytes),
+        (reason) => {
+          requestStop(reason);
+          return state.stop(signal.reason);
+        },
+        signal,
+      );
+      state.written += persistedBytes;
+      return { persistedBytes, trackBytes: state.written };
+    });
 
-  const commit = async (): Promise<StagedMergeInputs> => {
-    try {
-      if (terminal) throw new Error('页面辅助缓存会话已经结束。');
+  const commit = (): Promise<StagedMergeInputs> =>
+    run(async () => {
       if (
         tracks.video.total == null ||
         tracks.audio.total == null ||
@@ -880,11 +1149,15 @@ export async function beginPageAssistedMergeStaging(
           canDownloadSeparately: true,
         });
       }
-      await Promise.all([tracks.video.writable.close(), tracks.audio.writable.close()]);
-      const [videoFile, audioFile] = await Promise.all([
-        tracks.video.handle.getFile(),
-        tracks.audio.handle.getFile(),
-      ]);
+      await settlePair(
+        () => tracks.video.writable.close(),
+        () => tracks.audio.writable.close(),
+      );
+      throwIfAborted(signal);
+      const [videoFile, audioFile] = await settlePair(
+        () => tracks.video.handle.getFile(),
+        () => tracks.audio.handle.getFile(),
+      );
       if (videoFile.size !== tracks.video.written || audioFile.size !== tracks.audio.written) {
         throw mergeError('OUTPUT_SIZE_MISMATCH', '写入后的页面缓存大小与预期不一致。', {
           retryable: true,
@@ -892,7 +1165,7 @@ export async function beginPageAssistedMergeStaging(
         });
       }
       const createdAt = (options.now ?? Date.now)();
-      await writeStagedDescriptor(options.root, jobId, {
+      const raw = await writeStagedDescriptor(options.root, jobId, {
         version: STAGING_DESCRIPTOR_VERSION,
         requestFingerprint,
         videoBytes: videoFile.size,
@@ -900,22 +1173,18 @@ export async function beginPageAssistedMergeStaging(
         readBytes: videoFile.size + audioFile.size,
         createdAt,
         expiresAt: createdAt + reuseTtlMs,
-      });
-      terminal = true;
+      }, signal);
+      throwIfAborted(signal);
       committed = true;
       return {
         videoBlob: videoFile,
         audioBlob: audioFile,
         readBytes: videoFile.size + audioFile.size,
-        cleanup: () => cleanupStagedMergeInputs(options.root, jobId),
+        cleanup: cleanupOwnedStagedInputs(options.root, jobId, raw),
       };
-    } catch (error) {
-      await abort(error);
-      throw normalizeMergeError(error);
-    }
-  };
+    });
 
-  return { append, commit, abort };
+  return { append, commit, requestStop, abort };
 }
 
 /**
@@ -928,53 +1197,77 @@ export async function reuseStagedMergeInputsFromOpfs(
   jobId: string,
   options: ReuseStagedMergeInputsOptions,
 ): Promise<StagedMergeInputs | null> {
-  throwIfAborted(options.signal);
-  const descriptor = await readStagedDescriptor(options.root, jobId);
-  if (!descriptor) {
-    await cleanupStagedMergeInputs(options.root, jobId);
+  const { root, signal, onProgress, now = Date.now } = options;
+  throwIfAborted(signal);
+  request = structuredClone(request);
+  const discard = async (): Promise<null> => {
+    throwIfAborted(signal);
+    await cleanupStagedMergeInputs(root, jobId);
+    throwIfAborted(signal);
     return null;
-  }
+  };
+  const descriptor = await readStagedDescriptor(root, jobId, signal);
+  throwIfAborted(signal);
+  if (!descriptor) return discard();
+  const withinLifetime = () => {
+    const time = now();
+    return descriptor.createdAt <= time && time < descriptor.expiresAt;
+  };
+  const assertDescriptorCurrent = async (): Promise<void> => {
+    const current = await readStagedDescriptor(root, jobId, signal);
+    throwIfAborted(signal);
+    if (current?.raw === descriptor.raw) return;
+    // A late read cannot authorize cleanup or a destructive restage over the
+    // replacement descriptor. A new attempt will establish its own snapshot.
+    throw stagingDescriptorChanged();
+  };
   const fingerprint = await mergeStagingRequestFingerprint(request);
-  throwIfAborted(options.signal);
-  if (
-    descriptor.expiresAt <= (options.now ?? Date.now)() ||
-    descriptor.requestFingerprint !== fingerprint
-  ) {
-    await cleanupStagedMergeInputs(options.root, jobId);
-    return null;
+  throwIfAborted(signal);
+  if (!withinLifetime() || descriptor.requestFingerprint !== fingerprint) {
+    await assertDescriptorCurrent();
+    return discard();
   }
 
+  const readTrack = async (name: string): Promise<File> => {
+    throwIfAborted(signal);
+    const handle = await root.getFileHandle(name);
+    throwIfAborted(signal);
+    return handle.getFile();
+  };
+  const [videoName, audioName] = inputNames(jobId);
+  const pair = await settleStagingTrackPair(
+    () => readTrack(videoName),
+    () => readTrack(audioName),
+  ).catch(() => undefined);
+  throwIfAborted(signal);
+  await assertDescriptorCurrent();
+  throwIfAborted(signal);
+  if (!withinLifetime() || !pair) return discard();
+
+  const [videoFile, audioFile] = pair;
+  if (
+    videoFile.size !== descriptor.videoBytes ||
+    audioFile.size !== descriptor.audioBytes ||
+    videoFile.size + audioFile.size !== descriptor.readBytes
+  ) return discard();
   try {
-    const [videoName, audioName] = inputNames(jobId);
-    const [videoFile, audioFile] = await Promise.all([
-      options.root.getFileHandle(videoName).then((handle) => handle.getFile()),
-      options.root.getFileHandle(audioName).then((handle) => handle.getFile()),
-    ]);
-    if (
-      videoFile.size !== descriptor.videoBytes ||
-      audioFile.size !== descriptor.audioBytes ||
-      videoFile.size + audioFile.size !== descriptor.readBytes
-    ) {
-      await cleanupStagedMergeInputs(options.root, jobId);
-      return null;
-    }
-    options.onProgress?.({
+    onProgress?.({
       phase: 'fetching',
       ratio: 1,
       readBytes: descriptor.readBytes,
       totalBytes: descriptor.readBytes,
       message: '已复用安全预检下载，无需重复读取媒体。',
     });
-    return {
-      videoBlob: videoFile,
-      audioBlob: audioFile,
-      readBytes: descriptor.readBytes,
-      cleanup: () => cleanupStagedMergeInputs(options.root, jobId),
-    };
   } catch {
-    await cleanupStagedMergeInputs(options.root, jobId);
-    return null;
+    return discard();
   }
+  throwIfAborted(signal);
+  return {
+    videoBlob: videoFile,
+    audioBlob: audioFile,
+    readBytes: descriptor.readBytes,
+    cleanup: cleanupOwnedStagedInputs(root, jobId, descriptor.raw),
+  };
 }
 
 /** Removes expired, malformed and interrupted staging pairs after host restart. */
@@ -1006,10 +1299,14 @@ export async function stageMergeInputsToOpfs(
   jobId: string,
   options: StageMergeInputsOptions,
 ): Promise<StagedMergeInputs> {
+  // Retain only the admitted options and source metadata across cleanup, mirror
+  // probes, progress callbacks and the eventual descriptor/cleanup handoff.
+  options = { ...options };
+  request = structuredClone(request);
   await cleanupStagedMergeInputs(options.root, jobId);
   const selectedRequest = options.skipSourceSelection
     ? request
-    : (await resolveMergeRequestSources(request, options)).request;
+    : (await resolveAdmittedSources(request, options)).request;
   const controller = new AbortController();
   const abortFromCaller = (): void => controller.abort(options.signal?.reason);
   if (options.signal?.aborted) abortFromCaller();
@@ -1058,53 +1355,59 @@ export async function stageMergeInputsToOpfs(
   let tasks: Promise<File>[] = [];
   try {
     throwIfAborted(controller.signal);
-    const opening = Promise.allSettled([
-      options.root.getFileHandle(videoName, { create: true }),
-      options.root.getFileHandle(audioName, { create: true }),
-    ]);
+    const opening = settleStagingTrackPair(
+      () => options.root.getFileHandle(videoName, { create: true }),
+      () => options.root.getFileHandle(audioName, { create: true }),
+    );
     let opened: Awaited<typeof opening>;
     try {
       opened = await withMergeDeadline(opening, { signal: controller.signal, stage: 'storage' });
     } catch (error) {
       // A late getFileHandle can create a file; wait for it before cleanup.
-      await opening;
+      await opening.catch(() => undefined);
       throw error;
     }
-    const video = opened[0]!;
-    const audio = opened[1]!;
-    if (video.status === 'rejected') throw video.reason;
-    if (audio.status === 'rejected') throw audio.reason;
+    const [video, audio] = opened;
     throwIfAborted(controller.signal);
     reportProgress(true);
     tasks = [
-      downloadTrack(selectedRequest.video, video.value, videoState, taskOptions, reportProgress),
-      downloadTrack(selectedRequest.audio, audio.value, audioState, taskOptions, reportProgress),
+      downloadTrack(selectedRequest.video, video, videoState, taskOptions, reportProgress),
+      downloadTrack(selectedRequest.audio, audio, audioState, taskOptions, reportProgress),
     ];
     const [videoFile, audioFile] = await Promise.all(tasks);
     if (!videoFile || !audioFile) throw new Error('暂存轨道不完整');
     reportProgress(true);
     const readBytes = videoState.readBytes + audioState.readBytes;
+    let raw: string | undefined;
     if (options.preserveForReuse) {
       const createdAt = now();
       const reuseTtlMs = options.reuseTtlMs ?? STAGED_MERGE_INPUT_TTL_MS;
       if (!Number.isFinite(reuseTtlMs) || reuseTtlMs <= 0) {
         throw new TypeError('缓存复用有效期必须是正数');
       }
-      await writeStagedDescriptor(options.root, jobId, {
-        version: STAGING_DESCRIPTOR_VERSION,
-        requestFingerprint: await mergeStagingRequestFingerprint(selectedRequest),
-        videoBytes: videoFile.size,
-        audioBytes: audioFile.size,
-        readBytes,
-        createdAt,
-        expiresAt: createdAt + reuseTtlMs,
-      });
+      raw = await writeStagedDescriptor(
+        options.root,
+        jobId,
+        {
+          version: STAGING_DESCRIPTOR_VERSION,
+          requestFingerprint: await mergeStagingRequestFingerprint(selectedRequest),
+          videoBytes: videoFile.size,
+          audioBytes: audioFile.size,
+          readBytes,
+          createdAt,
+          expiresAt: createdAt + reuseTtlMs,
+        },
+        controller.signal,
+      );
     }
+    throwIfAborted(controller.signal);
     return {
       videoBlob: videoFile,
       audioBlob: audioFile,
       readBytes,
-      cleanup: () => cleanupStagedMergeInputs(options.root, jobId),
+      cleanup: raw === undefined
+        ? () => releaseStagedInputs(options.root, jobId)
+        : cleanupOwnedStagedInputs(options.root, jobId, raw),
     };
   } catch (error) {
     controller.abort(error);

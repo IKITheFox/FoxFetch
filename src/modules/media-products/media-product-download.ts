@@ -80,6 +80,7 @@ export function validateMediaProductDownload(
     pageUrl: state.pageUrl,
     pageTitle: state.pageTitle,
     ...(anchor ? { anchor } : {}),
+    ...(state.providerIdentity ? { providerIdentity: state.providerIdentity } : {}),
   }).find((candidate) => candidate.id === intent.productId);
   if (!product) throw new Error('成品视频已变化，列表正在自动更新');
 

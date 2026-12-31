@@ -3,7 +3,7 @@ import type {
   MergeMediaMetadataRequest,
   ResolvedMergeMediaMetadata,
 } from './types';
-import { createTimedMergeFetch } from './runtime-control';
+import { checkMergeAborted, createTimedMergeFetch } from './runtime-control';
 
 const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
 const MAX_EMBEDDED_BYTES = 1024 * 1024;
@@ -107,6 +107,7 @@ async function convertToJpeg(
   responseMimeType: string,
   dependencies: MetadataResolveDependencies,
 ): Promise<Uint8Array | undefined> {
+  checkMergeAborted(dependencies.signal);
   const createBitmap = dependencies.createImageBitmap ?? globalThis.createImageBitmap;
   const Canvas = globalThis.OffscreenCanvas;
   const createCanvas =
@@ -120,6 +121,9 @@ async function convertToJpeg(
     new Blob([bitmapBytes.buffer], { type: responseMimeType || 'image/webp' }),
   );
   try {
+    // createImageBitmap is not cancellable; close a late result without
+    // allocating a canvas or starting another encode after cancellation.
+    checkMergeAborted(dependencies.signal);
     const scale = Math.min(1, MAX_EDGE / Math.max(bitmap.width, bitmap.height));
     const width = Math.max(1, Math.round(bitmap.width * scale));
     const height = Math.max(1, Math.round(bitmap.height * scale));
@@ -128,9 +132,11 @@ async function convertToJpeg(
     if (!context) return undefined;
     context.drawImage(bitmap, 0, 0, width, height);
     for (const quality of [0.86, 0.76, 0.66]) {
-      const converted = new Uint8Array(
-        await (await canvas.convertToBlob({ type: 'image/jpeg', quality })).arrayBuffer(),
-      );
+      checkMergeAborted(dependencies.signal);
+      const encoded = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+      checkMergeAborted(dependencies.signal);
+      const converted = new Uint8Array(await encoded.arrayBuffer());
+      checkMergeAborted(dependencies.signal);
       if (converted.byteLength <= MAX_EMBEDDED_BYTES) return converted;
     }
     return undefined;
@@ -147,16 +153,18 @@ export async function resolveMergeMediaMetadata(
   request: MergeMediaMetadataRequest | undefined,
   dependencies: MetadataResolveDependencies = {},
 ): Promise<ResolvedMergeMediaMetadata | undefined> {
+  dependencies = { ...dependencies };
   const title = cleanTitle(request?.title);
   const coverUrl = normalizedHttpUrl(request?.coverUrl);
   if (!coverUrl) return title ? { title } : undefined;
 
+  let response: Response | undefined;
   try {
     const fetchImpl = createTimedMergeFetch(
       dependencies.fetch ?? globalThis.fetch,
       dependencies.signal,
     );
-    const response = await fetchImpl(coverUrl, {
+    response = await fetchImpl(coverUrl, {
       credentials: 'omit',
       redirect: 'follow',
       referrerPolicy: 'no-referrer',
@@ -164,6 +172,7 @@ export async function resolveMergeMediaMetadata(
     const finalUrl = normalizedHttpUrl(response.url || coverUrl);
     if (!finalUrl) return title ? { title } : undefined;
     const bytes = await readBoundedResponse(response);
+    checkMergeAborted(dependencies.signal);
     if (!bytes || bytes.byteLength === 0) return title ? { title } : undefined;
 
     const nativeMimeType = imageMimeFromBytes(bytes);
@@ -180,6 +189,10 @@ export async function resolveMergeMediaMetadata(
     }
   } catch {
     // Cover art is useful metadata, but must never invalidate a verified media output.
+  } finally {
+    // This helper never hands a Response to another owner. Rejected HTTP,
+    // length or redirect checks must release an otherwise unread body as well.
+    void response?.body?.cancel().catch(() => undefined);
   }
   return title ? { title } : undefined;
 }

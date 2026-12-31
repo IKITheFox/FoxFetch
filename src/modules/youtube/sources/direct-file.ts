@@ -24,7 +24,20 @@ export async function acquireYouTubeDirectFile(
     idleTimeoutMs?: number;
   },
 ): Promise<YouTubeDirectReadEvidence> {
-  options.signal.throwIfAborted();
+  // A caller changing its options object must not change this acquisition's
+  // cancellation owner, byte expectation, callbacks or destination after await.
+  const {
+    signal,
+    destination,
+    expectedBytes,
+    fetch: fetchOverride,
+    onProgress,
+    onTotal,
+    idleTimeoutMs,
+  } = options;
+  const fetcher = fetchOverride ?? fetch;
+  const timeout = idleTimeoutMs ?? 30_000;
+  signal.throwIfAborted();
   let url: URL;
   try {
     url = new URL(address);
@@ -41,12 +54,8 @@ export async function acquireYouTubeDirectFile(
     url.pathname !== '/videoplayback'
   )
     throw new Error('SOURCE_NOT_ALLOWED');
-  if (
-    options.expectedBytes !== undefined &&
-    (!Number.isSafeInteger(options.expectedBytes) || options.expectedBytes <= 0)
-  )
+  if (expectedBytes !== undefined && (!Number.isSafeInteger(expectedBytes) || expectedBytes <= 0))
     throw new Error('SOURCE_SIZE_INVALID');
-  const timeout = options.idleTimeoutMs ?? 30_000;
   if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 300_000)
     throw new Error('SOURCE_TIMEOUT_INVALID');
   const controller = new AbortController();
@@ -60,19 +69,24 @@ export async function acquireYouTubeDirectFile(
     }, timeout);
   };
   const abort = () => controller.abort();
-  const writer = options.destination.getWriter();
-  options.signal.addEventListener('abort', abort, { once: true });
+  const writer = destination.getWriter();
+  signal.addEventListener('abort', abort, { once: true });
+  let body: ReadableStream<Uint8Array> | undefined;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let writing = false;
   try {
+    signal.throwIfAborted();
     resetTimer();
-    const response = await (options.fetch ?? fetch)(address, {
+    const response = await fetcher(address, {
       method: 'GET',
       credentials: 'omit',
       redirect: 'error',
       cache: 'no-store',
       signal: controller.signal,
     });
+    // Own even a response rejected before getReader (invalid headers, late
+    // headers after cancellation, or a throwing metadata callback).
+    body = response.body ?? undefined;
     if (controller.signal.aborted) throw new Error('DIRECT_READ_ABORTED');
     if (response.status !== 200 && response.status !== 206)
       throw new Error(
@@ -100,18 +114,16 @@ export async function acquireYouTubeDirectFile(
       )
         throw new Error('SOURCE_PARTIAL_RESPONSE');
     } else if (response.headers.has('content-range')) throw new Error('SOURCE_PARTIAL_RESPONSE');
-    if (
-      options.expectedBytes !== undefined &&
-      declaredBytes !== null &&
-      options.expectedBytes !== declaredBytes
-    )
+    if (expectedBytes !== undefined && declaredBytes !== null && expectedBytes !== declaredBytes)
       throw new Error('SOURCE_SIZE_MISMATCH');
-    declaredBytes ??= options.expectedBytes ?? null;
-    options.onTotal?.(declaredBytes);
-    if (!response.body) throw new Error('SOURCE_BODY_MISSING');
-    reader = response.body.getReader();
+    declaredBytes ??= expectedBytes ?? null;
+    onTotal?.(declaredBytes);
+    if (controller.signal.aborted) throw new Error('DIRECT_READ_ABORTED');
+    if (!body) throw new Error('SOURCE_BODY_MISSING');
+    reader = body.getReader();
     let bytes = 0;
     for (;;) {
+      if (controller.signal.aborted) throw new Error('DIRECT_READ_ABORTED');
       resetTimer();
       const { done, value } = await reader.read();
       if (controller.signal.aborted) throw new Error('DIRECT_READ_ABORTED');
@@ -126,7 +138,7 @@ export async function acquireYouTubeDirectFile(
       await writer.write(value);
       writing = false;
       if (controller.signal.aborted) throw new Error('DIRECT_READ_ABORTED');
-      options.onProgress?.(bytes);
+      onProgress?.(bytes);
     }
     clearTimeout(timer);
     if (!bytes || (declaredBytes !== null && bytes !== declaredBytes))
@@ -134,14 +146,23 @@ export async function acquireYouTubeDirectFile(
     writing = true;
     await writer.close();
     writing = false;
-    options.signal.throwIfAborted();
+    signal.throwIfAborted();
     return { bytes, declaredBytes, responseStatus: response.status, mediaVerified: false };
   } catch (error) {
-    options.onTotal?.(null);
     controller.abort();
-    await Promise.allSettled([reader?.cancel(), writer.abort()]);
+    clearTimeout(timer);
+    try {
+      onTotal?.(null);
+    } catch {
+      // Secondary metadata notification failure must not replace the primary
+      // sanitized error or prevent transport/writer cleanup.
+    }
+    await Promise.allSettled([
+      Promise.resolve().then(() => (reader ? reader.cancel() : body?.cancel())),
+      Promise.resolve().then(() => writer.abort()),
+    ]);
     /* eslint-disable preserve-caught-error -- Network causes may contain private signed media URLs. */
-    if (options.signal.aborted) throw new Error('DOWNLOAD_CANCELED');
+    if (signal.aborted) throw new Error('DOWNLOAD_CANCELED');
     if (timedOut) throw new Error('SOURCE_READ_TIMEOUT');
     if (writing)
       throw new Error(
@@ -155,7 +176,7 @@ export async function acquireYouTubeDirectFile(
     /* eslint-enable preserve-caught-error */
   } finally {
     clearTimeout(timer);
-    options.signal.removeEventListener('abort', abort);
+    signal.removeEventListener('abort', abort);
     reader?.releaseLock();
     writer.releaseLock();
   }

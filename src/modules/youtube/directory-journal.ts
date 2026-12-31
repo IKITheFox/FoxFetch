@@ -1,4 +1,5 @@
 import { validateDownloadFilename } from '../downloads/download-target';
+import { validateYouTubeAllocatedFilename } from './allocated-filename';
 
 export interface YouTubeDirectoryWriteRecord {
   jobId: string;
@@ -12,16 +13,22 @@ export interface YouTubeDirectoryWriteRecord {
   phase: 'intent' | 'allocated' | 'verified' | 'unknown' | 'removed';
 }
 
-function readRecord(value: unknown): YouTubeDirectoryWriteRecord {
+const UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
+const JOB_ID = new RegExp(`^${UUID_PATTERN}$`, 'iu');
+const HANDLE_ID = new RegExp(`^youtube-${UUID_PATTERN}$`, 'iu');
+
+export function readDirectoryWriteRecord(
+  value: unknown,
+  deferAllocationBinding = false,
+): YouTubeDirectoryWriteRecord {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new Error('DIRECTORY_JOURNAL_INVALID');
   const r = value as Record<string, unknown>;
-  const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
   if (
     typeof r.jobId !== 'string' ||
-    !new RegExp(`^${uuid}$`, 'iu').test(r.jobId) ||
+    !JOB_ID.test(r.jobId) ||
     typeof r.handleId !== 'string' ||
-    !new RegExp(`^youtube-${uuid}$`, 'iu').test(r.handleId) ||
+    !HANDLE_ID.test(r.handleId) ||
     typeof r.kind !== 'string' ||
     !['merged', 'video', 'audio'].includes(r.kind) ||
     typeof r.phase !== 'string' ||
@@ -34,7 +41,8 @@ function readRecord(value: unknown): YouTubeDirectoryWriteRecord {
     validateDownloadFilename(r.requestedName) !== r.requestedName ||
     (r.actualName !== undefined &&
       (typeof r.actualName !== 'string' ||
-        validateDownloadFilename(r.actualName) !== r.actualName)) ||
+        (!deferAllocationBinding &&
+          validateYouTubeAllocatedFilename(r.requestedName, r.actualName) !== r.actualName))) ||
     (['allocated', 'verified'].includes(String(r.phase)) && !r.actualName) ||
     (r.phase === 'intent' && r.actualName !== undefined)
   )
@@ -50,34 +58,68 @@ function readRecord(value: unknown): YouTubeDirectoryWriteRecord {
     phase: r.phase as YouTubeDirectoryWriteRecord['phase'],
   };
 }
-const key = (r: YouTubeDirectoryWriteRecord) => `${r.jobId}:${r.kind}`;
-function readRecords(value: unknown): YouTubeDirectoryWriteRecord[] {
+export const directoryWriteKey = (r: Pick<YouTubeDirectoryWriteRecord, 'jobId' | 'kind'>) =>
+  `${r.jobId}:${r.kind}`;
+const key = directoryWriteKey;
+export function readDirectoryWriteRecords(value: unknown): YouTubeDirectoryWriteRecord[] {
   if (value === undefined) return [];
   if (!value || typeof value !== 'object') throw new Error('DIRECTORY_JOURNAL_INVALID');
   const v = value as { version?: unknown; records?: unknown };
   if (v.version !== 1 || !Array.isArray(v.records) || v.records.length > 256)
     throw new Error('DIRECTORY_JOURNAL_INVALID');
-  const records = v.records.map(readRecord);
+  const records = v.records.map((record) => readDirectoryWriteRecord(record));
   if (new Set(records.map(key)).size !== records.length)
     throw new Error('DIRECTORY_JOURNAL_INVALID');
-  for (const r of records)
-    for (const other of records) {
-      if (r === other) continue;
-      if (
-        r.jobId === other.jobId &&
-        (r.handleId !== other.handleId || r.kind === 'merged' || other.kind === 'merged')
-      )
-        throw new Error('DIRECTORY_JOURNAL_INVALID');
-      if (
-        r.actualName &&
-        r.handleId === other.handleId &&
-        r.actualName === other.actualName &&
-        r.phase !== 'removed' &&
-        other.phase !== 'removed'
-      )
-        throw new Error('DIRECTORY_JOURNAL_INVALID');
+  // Validation remains complete, but does not compare every record to every
+  // other record on every read/checkpoint. These indexes are call-local and
+  // bounded by the existing 256-record envelope, never a persistent cache.
+  const jobs = new Map<string, { handleId: string; merged: boolean }>();
+  const allocations = new Map<string, Set<string>>();
+  for (const record of records) {
+    const job = jobs.get(record.jobId);
+    if (job && (job.handleId !== record.handleId || job.merged || record.kind === 'merged'))
+      throw new Error('DIRECTORY_JOURNAL_INVALID');
+    if (!job)
+      jobs.set(record.jobId, { handleId: record.handleId, merged: record.kind === 'merged' });
+    if (record.actualName && record.phase !== 'removed') {
+      let names = allocations.get(record.handleId);
+      if (!names) {
+        names = new Set();
+        allocations.set(record.handleId, names);
+      }
+      if (names.has(record.actualName)) throw new Error('DIRECTORY_JOURNAL_INVALID');
+      names.add(record.actualName);
     }
+  }
   return records;
+}
+
+const readRecord = readDirectoryWriteRecord;
+const readRecords = readDirectoryWriteRecords;
+export interface DirectoryCheckpoint {
+  record: YouTubeDirectoryWriteRecord;
+  /** A persistent transaction revision; absent for injected version-1 storage. */
+  revision?: number;
+}
+export interface DirectoryHistoryPage {
+  records: YouTubeDirectoryWriteRecord[];
+  next?: string;
+}
+export interface DirectoryPersistentOperations {
+  getRecord(
+    jobId: string,
+    kind: YouTubeDirectoryWriteRecord['kind'],
+  ): Promise<YouTubeDirectoryWriteRecord | undefined>;
+  readJob(jobId: string): Promise<YouTubeDirectoryWriteRecord[]>;
+  historyPage(options?: { after?: string; limit?: number }): Promise<DirectoryHistoryPage>;
+  receiptPage(options?: { after?: string; limit?: number }): Promise<DirectoryHistoryPage>;
+  checkpoint(
+    value: YouTubeDirectoryWriteRecord,
+    options?: { createOnly?: boolean; revision?: number; initialize?: boolean },
+  ): Promise<DirectoryCheckpoint>;
+  retry(value: YouTubeDirectoryWriteRecord): Promise<DirectoryCheckpoint>;
+  beginRecheck(value: YouTubeDirectoryWriteRecord): Promise<DirectoryCheckpoint>;
+  resumeIntent(value: YouTubeDirectoryWriteRecord): Promise<DirectoryCheckpoint>;
 }
 
 /** Private allocation ownership, not a file-success proof or permission grant.
@@ -90,6 +132,7 @@ export class YouTubeDirectoryJournal {
       write(value: unknown): Promise<void>;
       /** Production stores must atomically read, validate and update across contexts. */
       update?(change: (value: unknown) => unknown): Promise<void>;
+      persistent?: DirectoryPersistentOperations;
     },
   ) {}
 
@@ -97,11 +140,115 @@ export class YouTubeDirectoryJournal {
     return this.enqueue(async () => readRecords(await this.storage.read()));
   }
 
+  /** Point/job reads include archived receipts; read() deliberately stays hot-only. */
+  get(jobId: string, kind: YouTubeDirectoryWriteRecord['kind']) {
+    return this.storage.persistent
+      ? this.enqueue(() => this.storage.persistent!.getRecord(jobId, kind))
+      : this.read().then((records) => records.find((r) => r.jobId === jobId && r.kind === kind));
+  }
+
+  readJob(jobId: string): Promise<YouTubeDirectoryWriteRecord[]> {
+    return this.storage.persistent
+      ? this.enqueue(() => this.storage.persistent!.readJob(jobId))
+      : this.read().then((records) => records.filter((r) => r.jobId === jobId));
+  }
+
+  historyPage(options: { after?: string; limit?: number } = {}): Promise<DirectoryHistoryPage> {
+    const { after } = options;
+    const limit = options.limit ?? 256;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 256)
+      return Promise.reject(new Error('DIRECTORY_HISTORY_LIMIT_INVALID'));
+    if (this.storage.persistent)
+      return this.enqueue(() => this.storage.persistent!.historyPage(
+        after === undefined ? { limit } : { after, limit },
+      ));
+    return this.read().then((records) => {
+      // The cursor and IndexedDB keys both use code-unit order.
+      const ordered = records.sort((a, b) => {
+        const left = key(a);
+        const right = key(b);
+        return left < right ? -1 : left > right ? 1 : 0;
+      });
+      const remaining = ordered.filter((r) => after === undefined || key(r) > after);
+      const page = remaining.slice(0, limit);
+      return { records: page, ...(remaining.length > limit ? { next: key(page.at(-1)!) } : {}) };
+    });
+  }
+
+  /** Immutable attempt proofs, separate from the current output projection. */
+  receiptPage(options: { after?: string; limit?: number } = {}): Promise<DirectoryHistoryPage> {
+    const { after } = options;
+    const limit = options.limit ?? 256;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 256)
+      return Promise.reject(new Error('DIRECTORY_HISTORY_LIMIT_INVALID'));
+    return this.storage.persistent
+      ? this.enqueue(() => this.storage.persistent!.receiptPage(
+          after === undefined ? { limit } : { after, limit },
+        ))
+      : Promise.resolve({ records: [] });
+  }
+
+  async reserveSave(
+    value: YouTubeDirectoryWriteRecord,
+    initialize = true,
+  ): Promise<DirectoryCheckpoint> {
+    const record = readRecord(value);
+    if (this.storage.persistent)
+      return this.enqueue(() =>
+        this.storage.persistent!.checkpoint(record, { createOnly: true, initialize }),
+      );
+    await this.put(record, { createOnly: true });
+    return { record };
+  }
+
+  async checkpoint(
+    value: YouTubeDirectoryWriteRecord,
+    revision?: number,
+  ): Promise<DirectoryCheckpoint> {
+    const record = readRecord(value, true);
+    if (this.storage.persistent)
+      return this.enqueue(() =>
+        this.storage.persistent!.checkpoint(record, revision === undefined ? {} : { revision }),
+      );
+    await this.put(record);
+    return { record };
+  }
+
+  async retryCheckpoint(value: YouTubeDirectoryWriteRecord): Promise<DirectoryCheckpoint> {
+    const record = readRecord(value);
+    if (this.storage.persistent) return this.enqueue(() => this.storage.persistent!.retry(record));
+    return { record: await this.reserveRetry(record) };
+  }
+
+  async beginRecheck(value: YouTubeDirectoryWriteRecord): Promise<DirectoryCheckpoint> {
+    const record = readRecord(value);
+    if (this.storage.persistent)
+      return this.enqueue(() => this.storage.persistent!.beginRecheck(record));
+    // Injected v1 stores keep their existing semantics; no cross-context CAS is claimed.
+    return { record };
+  }
+
+  async resumeIntent(value: YouTubeDirectoryWriteRecord): Promise<DirectoryCheckpoint> {
+    const record = readRecord(value);
+    if (this.storage.persistent)
+      return this.enqueue(() => this.storage.persistent!.resumeIntent(record));
+    const current = await this.get(record.jobId, record.kind);
+    if (
+      !current ||
+      current.phase !== 'intent' ||
+      JSON.stringify(current) !== JSON.stringify(record)
+    )
+      throw new Error('DIRECTORY_RETRY_REJECTED');
+    return { record: current };
+  }
+
   /** Explicit retry reservation. Atomically replace only the exact, confirmed
    * removed attempt. No filesystem operation occurs here; unknown outputs must
    * be reconciled instead. Old callbacks remain fenced by the attempt number. */
   async reserveRetry(value: YouTubeDirectoryWriteRecord): Promise<YouTubeDirectoryWriteRecord> {
     const expected = readRecord(value);
+    if (this.storage.persistent)
+      return (await this.enqueue(() => this.storage.persistent!.retry(expected))).record;
     if (expected.phase !== 'removed' || !expected.actualName || (expected.attempt ?? 0) >= 1000)
       throw new Error('DIRECTORY_RETRY_REJECTED');
     const next: YouTubeDirectoryWriteRecord = {
@@ -143,8 +290,17 @@ export class YouTubeDirectoryJournal {
     value: YouTubeDirectoryWriteRecord,
     options: { createOnly?: boolean } = {},
   ): Promise<void> {
-    const incoming = readRecord(value); // Snapshot before waiting for another write.
+    // Snapshot scalar ownership now; compare an existing reservation before
+    // canonical admission so identity changes keep their original error. The
+    // complete payload below still binds every actual name before any write.
+    const incoming = readRecord(value, true);
     const createOnly = options.createOnly === true;
+    if (this.storage.persistent) {
+      await this.enqueue(() =>
+        this.storage.persistent!.checkpoint(incoming, { createOnly, initialize: createOnly }),
+      );
+      return;
+    }
     return this.enqueue(async () => {
       const change = (value: unknown) => {
         const records = readRecords(value);

@@ -170,7 +170,8 @@ export function inspectHevcParameterSets(bytes: Uint8Array): {
       throw new Error('Invalid hvcC header.');
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const types = new Set<number>();
-    const sps: HevcSpsEvidence[] = [];
+    let first: HevcSpsEvidence | undefined;
+    let conflict = false;
     let offset = 23;
     for (let array = 0; array < bytes[22]!; array += 1) {
       if (offset + 3 > bytes.length) throw new Error('Truncated hvcC array.');
@@ -190,19 +191,22 @@ export function inspectHevcParameterSets(bytes: Uint8Array): {
         // Multilayer syntax is intentionally not inferred as a single-layer SPS.
         if (nal[0]! & 1 || nal[1]! & 0xf8) throw new Error('Multilayer hvcC syntax.');
         types.add(type);
-        if (type === 33) sps.push(readSps(nal));
+        if (type === 33) {
+          // Parse every SPS even after a conflict so a damaged tail still fails closed.
+          const item = readSps(nal);
+          first ??= item;
+          conflict ||=
+            item.chromaFormatIdc !== (bytes[16]! & 3) ||
+            item.bitDepthLuma !== 8 + (bytes[17]! & 7) ||
+            item.bitDepthChroma !== 8 + (bytes[18]! & 7) ||
+            item.colour?.colourPrimaries !== first.colour?.colourPrimaries ||
+            item.colour?.transferCharacteristics !== first.colour?.transferCharacteristics ||
+            item.colour?.matrixCoefficients !== first.colour?.matrixCoefficients ||
+            item.colour?.fullRange !== first.colour?.fullRange;
+        }
       }
     }
     if (offset !== bytes.length) throw new Error('Unexpected hvcC trailing bytes.');
-    const first = sps[0];
-    const conflict =
-      sps.some((item) => JSON.stringify(item) !== JSON.stringify(first)) ||
-      sps.some(
-        (item) =>
-          item.chromaFormatIdc !== (bytes[16]! & 3) ||
-          item.bitDepthLuma !== 8 + (bytes[17]! & 7) ||
-          item.bitDepthChroma !== 8 + (bytes[18]! & 7),
-      );
     return {
       complete: [32, 33, 34].every((type) => types.has(type)) && !!first,
       conflict,

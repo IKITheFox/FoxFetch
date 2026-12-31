@@ -21,10 +21,18 @@ export interface SiteMediaCandidate {
 interface ScriptCacheEntry {
   routeKey: string;
   text: string;
-  candidates: SiteMediaCandidate[];
+  candidates: readonly Readonly<SiteMediaCandidate>[];
 }
 
 const scriptCache = new WeakMap<HTMLScriptElement, ScriptCacheEntry>();
+
+/** Local read-only input to a consumer proof. Never parses, fills or refreshes
+ * this cache; the ordinary scanner remains its only writer. */
+export function peekInlineSiteMediaCache(
+  script: HTMLScriptElement,
+): Readonly<ScriptCacheEntry> | undefined {
+  return scriptCache.get(script);
+}
 
 function asRecord(value: unknown): JsonRecord | undefined {
   return value != null && typeof value === 'object' && !Array.isArray(value)
@@ -123,18 +131,20 @@ function assignedJsonObjects(source: string, assignment: RegExp): JsonRecord[] {
   return values;
 }
 
-function hostMatches(pageUrl: string, domain: string): boolean {
+function hostMatches(pageUrl: string, domain: string, parsedUrl?: URL): boolean {
   try {
-    const hostname = new URL(pageUrl).hostname.toLowerCase();
+    const hostname = (parsedUrl ?? new URL(pageUrl)).hostname.toLowerCase();
     return hostname === domain || hostname.endsWith(`.${domain}`);
   } catch {
     return false;
   }
 }
 
-function currentBilibiliId(pageUrl: string): string | undefined {
+function currentBilibiliId(pageUrl: string, parsedUrl?: URL): string | undefined {
   try {
-    return /\/video\/(BV[0-9A-Za-z]+)/u.exec(new URL(pageUrl).pathname)?.[1]?.toUpperCase();
+    return /\/video\/(BV[0-9A-Za-z]+)/u
+      .exec((parsedUrl ?? new URL(pageUrl)).pathname)?.[1]
+      ?.toUpperCase();
   } catch {
     return undefined;
   }
@@ -147,17 +157,17 @@ function numericIdentifier(value: unknown): string | undefined {
   return raw.replace(/^0+(?=\d)/u, '');
 }
 
-function currentBilibiliCid(pageUrl: string): string | undefined {
+function currentBilibiliCid(pageUrl: string, parsedUrl?: URL): string | undefined {
   try {
-    return numericIdentifier(new URL(pageUrl).searchParams.get('cid'));
+    return numericIdentifier((parsedUrl ?? new URL(pageUrl)).searchParams.get('cid'));
   } catch {
     return undefined;
   }
 }
 
-function currentYouTubeId(pageUrl: string): string | undefined {
+function currentYouTubeId(pageUrl: string, parsedUrl?: URL): string | undefined {
   try {
-    const url = new URL(pageUrl);
+    const url = parsedUrl ?? new URL(pageUrl);
     const candidate =
       url.pathname === '/watch'
         ? url.searchParams.get('v')
@@ -165,6 +175,39 @@ function currentYouTubeId(pageUrl: string): string | undefined {
     return candidate && /^[0-9A-Za-z_-]{6,32}$/u.test(candidate) ? candidate : undefined;
   } catch {
     return undefined;
+  }
+}
+
+// The caller must separately bind the active document and recheck the live
+// tab against stored state. Only a browser-confirmed part change may cross p.
+export function sameBilibiliDockVideo(
+  senderUrl: string,
+  readUrl: string,
+  currentTabUrl?: string,
+): boolean {
+  try {
+    const sender = new URL(senderUrl);
+    const read = new URL(readUrl);
+    if (sender.origin !== 'https://www.bilibili.com' || sender.origin !== read.origin ||
+        sender.pathname !== read.pathname || sender.hash !== read.hash ||
+        !/^\/video\/(?:BV[0-9A-Za-z]{10}|av\d+)\/?$/.test(sender.pathname)) return false;
+    for (const url of [sender, read]) {
+      if (url.username || url.password) return false;
+      for (const key of ['p', 'cid']) {
+        const values = url.searchParams.getAll(key);
+        if (values.length > 1 || values.some((value) => !/^[1-9]\d*$/.test(value))) return false;
+      }
+    }
+    const route = siteMediaRouteKey(senderUrl);
+    const next = siteMediaRouteKey(readUrl);
+    if (!route.startsWith('bilibili:') || !next.startsWith('bilibili:')) return false;
+    if (route === next) return true;
+    const part = sender.searchParams.get('p') ?? '1';
+    const nextPart = read.searchParams.get('p') ?? '1';
+    return currentTabUrl === readUrl && part !== nextPart &&
+      [part, nextPart].every((value) => Number.isSafeInteger(Number(value)));
+  } catch {
+    return false;
   }
 }
 
@@ -179,15 +222,18 @@ function currentYouTubeId(pageUrl: string): string | undefined {
 export function siteMediaRouteKey(pageUrl: string): string {
   try {
     const url = new URL(pageUrl);
-    if (hostMatches(pageUrl, 'youtube.com') || hostMatches(pageUrl, 'youtube-nocookie.com')) {
-      const videoId = currentYouTubeId(pageUrl);
+    if (
+      hostMatches(pageUrl, 'youtube.com', url) ||
+      hostMatches(pageUrl, 'youtube-nocookie.com', url)
+    ) {
+      const videoId = currentYouTubeId(pageUrl, url);
       if (videoId) return `youtube:${videoId}`;
     }
-    if (hostMatches(pageUrl, 'bilibili.com')) {
-      const videoId = currentBilibiliId(pageUrl);
+    if (hostMatches(pageUrl, 'bilibili.com', url)) {
+      const videoId = currentBilibiliId(pageUrl, url);
       if (videoId) {
         const part = numericIdentifier(url.searchParams.get('p')) ?? '1';
-        const cid = currentBilibiliCid(pageUrl) ?? '';
+        const cid = currentBilibiliCid(pageUrl, url) ?? '';
         return `bilibili:${videoId}:p=${part}:cid=${cid}`;
       }
     }
@@ -294,7 +340,10 @@ export function extractSiteMediaCandidatesFromScripts(
   return deduplicate(candidates);
 }
 
-export function collectInlineSiteMedia(doc: Document): SiteMediaCandidate[] {
+export function collectInlineSiteMedia(
+  doc: Document,
+  onScript?: (script: HTMLScriptElement, text: string, entry: Readonly<ScriptCacheEntry>) => void,
+): SiteMediaCandidate[] {
   const candidates: SiteMediaCandidate[] = [];
   const routeKey = siteMediaRouteKey(doc.URL);
   for (const script of doc.querySelectorAll<HTMLScriptElement>('script:not([src])')) {
@@ -306,11 +355,14 @@ export function collectInlineSiteMedia(doc: Document): SiteMediaCandidate[] {
       // belonging to the next route. A newly inserted or updated script is parsed
       // normally below.
       if (cached.routeKey === routeKey) candidates.push(...cached.candidates);
+      onScript?.(script, text, cached);
       continue;
     }
     const extracted = extractSiteMediaCandidatesFromScripts([text], doc.URL);
-    scriptCache.set(script, { routeKey, text, candidates: extracted });
+    const entry = { routeKey, text, candidates: extracted };
+    scriptCache.set(script, entry);
     candidates.push(...extracted);
+    onScript?.(script, text, entry);
   }
   return deduplicate(candidates);
 }

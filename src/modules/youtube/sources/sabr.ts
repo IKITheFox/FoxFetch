@@ -3,11 +3,13 @@ import {
   createSegmentProgressTracker,
   type SegmentProgress,
 } from './segment-progress';
-import { waitForSabrOutput } from './output-backpressure';
+import { createSabrOutputGate } from './output-backpressure';
 import { createSabrSegmentStores } from './segment-store';
 import { SabrStream, type InitializedFormat } from 'googlevideo/sabr-stream';
 import type { SabrFormat } from 'googlevideo/shared-types';
 import { StreamerContext, VideoPlaybackAbrRequest } from 'googlevideo/protos';
+import { sameFormat, validateSabrSelection } from './sabr-selection-validation';
+export { validateSabrSelection } from './sabr-selection-validation';
 
 export interface SabrAcquisitionRequest {
   serverAbrStreamingUrl: string;
@@ -57,24 +59,6 @@ export function validateSabrEndpoint(value: string): URL {
     throw new Error('SOURCE_NOT_ALLOWED');
   }
   return url;
-}
-
-function sameFormat(left: SabrFormat, right: SabrFormat): boolean {
-  return (
-    left.itag === right.itag &&
-    left.lastModified === right.lastModified &&
-    (left.xtags ?? '') === (right.xtags ?? '') &&
-    (left.audioTrackId ?? '') === (right.audioTrackId ?? '')
-  );
-}
-
-/** The protocol key must uniquely identify the chosen track, including language variants. */
-export function validateSabrSelection(formats: SabrFormat[], expected: SabrFormat): void {
-  const matches = formats.filter(
-    (f) => f.itag === expected.itag && (f.xtags ?? '') === (expected.xtags ?? ''),
-  );
-  if (matches.length !== 1 || !sameFormat(matches[0]!, expected))
-    throw new Error('TRACK_IDENTITY_MISMATCH');
 }
 
 function matchesInitialization(format: InitializedFormat, expected: SabrFormat): boolean {
@@ -153,6 +137,17 @@ export async function acquireSabrTracks(
     onNetwork?: (event: import('./sabr-transport').SabrNetworkEvent) => void;
   },
 ): Promise<{ video: SabrTrackEvidence; audio: SabrTrackEvidence }> {
+  // The typed protocol metadata is scalar except for these flat containers.
+  // Own them before validation/await; native streams, signals and callbacks
+  // intentionally retain their identities, not the caller's mutable options.
+  request = {
+    ...request,
+    clientInfo: { ...request.clientInfo },
+    formats: request.formats.map((format) => ({ ...format })),
+    video: { ...request.video },
+    audio: { ...request.audio },
+  };
+  options = { ...options };
   validateSabrEndpoint(request.serverAbrStreamingUrl);
   validateSabrSelection(request.formats, request.video);
   validateSabrSelection(request.formats, request.audio);
@@ -185,6 +180,8 @@ export async function acquireSabrTracks(
   const network = options.fetch ?? fetch;
   const { fetchSabrResponse } = await import('./sabr-transport');
   let requestNumber = 0;
+  const transportPipes = new Set<Promise<void>>();
+  let transportPipeFailed = false;
   const stream = new SabrStream({
     ...request,
     fetch: async (input, init) => {
@@ -222,70 +219,99 @@ export async function acquireSabrTracks(
       if (!response.ok || !response.body) throw new Error(`SOURCE_HTTP_${response.status}`);
       // Response totals are diagnostics only, never a memory budget.
       let received = 0;
-      const bounded = response.body.pipeThrough(
-        new TransformStream<Uint8Array, Uint8Array>({
-          async transform(chunk, controller) {
-            await waitForSabrOutput(() => stream.getQueuedByteLength() + writingBytes, signal);
-            received += chunk.byteLength;
-            options.onDiagnostic?.('RESPONSE_BYTES', received);
-            options.onDiagnostic?.('RETAINED_BYTES', stream.getBufferedByteLength());
-            options.onDiagnostic?.('WRITING_BYTES', writingBytes);
-            assertSabrBufferBudget(chunk.byteLength, stream.getBufferedByteLength(), writingBytes);
-            controller.enqueue(chunk);
-          },
-        }),
+      const bounded = new TransformStream<Uint8Array, Uint8Array>({
+        async transform(chunk, controller) {
+          await outputGate.wait();
+          received += chunk.byteLength;
+          options.onDiagnostic?.('RESPONSE_BYTES', received);
+          options.onDiagnostic?.('RETAINED_BYTES', stream.getBufferedByteLength());
+          options.onDiagnostic?.('WRITING_BYTES', writingBytes);
+          assertSabrBufferBudget(chunk.byteLength, stream.getBufferedByteLength(), writingBytes);
+          controller.enqueue(chunk);
+        },
+      });
+      // pipeThrough hides the pipeTo task; downstream cancel may precede raw cleanup.
+      const piping = response.body.pipeTo(bounded.writable);
+      transportPipes.add(piping);
+      void piping.then(
+        () => transportPipes.delete(piping),
+        () => {
+          transportPipeFailed = true;
+          transportPipes.delete(piping);
+        },
       );
-      return new Response(bounded, { status: response.status, headers: response.headers });
+      return new Response(bounded.readable, { status: response.status, headers: response.headers });
     },
   });
+  const outputGate = createSabrOutputGate(
+    () => stream.getQueuedByteLength() + writingBytes,
+    signal,
+  );
   const segmentStores = options.segmentDirectory
     ? createSabrSegmentStores(options.segmentDirectory, signal)
     : undefined;
-  if (segmentStores)
-    stream.configureBuffering({
-      createSegmentStore: () => segmentStores.create(),
-      waitForOutput: () =>
-        waitForSabrOutput(() => stream.getQueuedByteLength() + writingBytes, signal),
-    });
-  if (initialContext) stream.seedSabrContexts(initialContext.sabrContexts);
   let identityFailure = false;
-  stream.on('formatInitialization', (format) => {
-    if (
-      !matchesInitialization(format, request.video) &&
-      !matchesInitialization(format, request.audio)
-    ) {
-      identityFailure = true;
+  let abortFailureReported = false;
+  const abort = () => {
+    try {
       stream.abort();
-      return;
+    } catch {
+      // The combined signal independently cancels transport/output consumers.
+      // A library abort hook must not replace the primary error or escape a
+      // native abort event listener; do not retry or disclose its private text.
+      if (abortFailureReported) return;
+      abortFailureReported = true;
+      try {
+        options.onDiagnostic?.('SABR_ABORT_FAILED', 1);
+      } catch {
+        // Diagnostics cannot prevent remaining owned cleanup.
+      }
     }
-    // Reinitialization would reset the library's segment map while the output
-    // already contains earlier bytes. It must not be silently concatenated.
-    if (
-      initialized.some(
-        (previous) =>
-          previous.formatInitializationMetadata.formatId?.itag ===
-            format.formatInitializationMetadata.formatId?.itag &&
-          (previous.formatInitializationMetadata.formatId?.xtags ?? '') ===
-            (format.formatInitializationMetadata.formatId?.xtags ?? ''),
-      )
-    ) {
-      identityFailure = true;
-      stream.abort();
-      return;
-    }
-    initialized.push(format);
-  });
-  stream.on('streamProtectionStatusUpdate', (status) => {
-    options.onDiagnostic?.('PROTECTION_STATUS', status.status ?? 0);
-    if (status.status === 3) {
-      attestationRequired = true;
-      // Let the library finish its current status handler before resetState.
-      // A verification requirement is not a transient network error to retry.
-      queueMicrotask(() => failureController.abort());
-    }
-  });
-  const abort = () => stream.abort();
-  signal.addEventListener('abort', abort, { once: true });
+  };
+  const setup = () => {
+    if (segmentStores)
+      stream.configureBuffering({
+        createSegmentStore: () => segmentStores.create(),
+        waitForOutput: () => outputGate.wait(),
+      });
+    if (initialContext) stream.seedSabrContexts(initialContext.sabrContexts);
+    stream.on('formatInitialization', (format) => {
+      if (
+        !matchesInitialization(format, request.video) &&
+        !matchesInitialization(format, request.audio)
+      ) {
+        identityFailure = true;
+        abort();
+        return;
+      }
+      // Reinitialization would reset the library's segment map while the output
+      // already contains earlier bytes. It must not be silently concatenated.
+      if (
+        initialized.some(
+          (previous) =>
+            previous.formatInitializationMetadata.formatId?.itag ===
+              format.formatInitializationMetadata.formatId?.itag &&
+            (previous.formatInitializationMetadata.formatId?.xtags ?? '') ===
+              (format.formatInitializationMetadata.formatId?.xtags ?? ''),
+        )
+      ) {
+        identityFailure = true;
+        abort();
+        return;
+      }
+      initialized.push(format);
+    });
+    stream.on('streamProtectionStatusUpdate', (status) => {
+      options.onDiagnostic?.('PROTECTION_STATUS', status.status ?? 0);
+      if (status.status === 3) {
+        attestationRequired = true;
+        // Let the library finish its current status handler before resetState.
+        // A verification requirement is not a transient network error to retry.
+        queueMicrotask(() => failureController.abort());
+      }
+    });
+    signal.addEventListener('abort', abort, { once: true });
+  };
   const written = { video: 0, audio: 0 };
   const stableProgress = createSegmentProgressTracker();
   const publishSegments = () => {
@@ -300,6 +326,7 @@ export async function acquireSabrTracks(
     options.onSegments?.(stableProgress(video && audio ? { video, audio } : null));
   };
   let lastProgressTime = 0;
+  let acquisitionFailed = false;
   async function consume(
     source: ReadableStream<Uint8Array>,
     destination: WritableStream<Uint8Array>,
@@ -316,6 +343,7 @@ export async function acquireSabrTracks(
               await writer.write(chunk);
             } finally {
               writingBytes -= chunk.byteLength;
+              outputGate.notify();
             }
             bytes += chunk.byteLength;
             total += chunk.byteLength;
@@ -336,6 +364,8 @@ export async function acquireSabrTracks(
     return bytes;
   }
   try {
+    setup();
+    signal.throwIfAborted();
     const result = await stream.start({
       videoFormat: request.video,
       audioFormat: request.audio,
@@ -358,8 +388,9 @@ export async function acquireSabrTracks(
       audio: validateSabrTrack(audio, request.audio, audioBytes!),
     };
   } catch (error) {
+    acquisitionFailed = true;
     failureController.abort();
-    stream.abort();
+    abort();
     // Let both destinations release their locks before the caller removes staging files.
     await Promise.allSettled(consumers);
     // Never serialize a protocol error containing a signed URL.
@@ -388,6 +419,37 @@ export async function acquireSabrTracks(
     );
   } finally {
     signal.removeEventListener('abort', abort);
-    await segmentStores?.dispose();
+    outputGate.dispose();
+    let cleanupFailed = false;
+    try {
+      // Consumers can stop before the library's parser/response cancellation settles.
+      // Join its original task before removing files or releasing the staging owner.
+      await stream.waitForProcessing();
+    } catch {
+      cleanupFailed = true;
+    }
+    // Parser completion does not join pipeThrough's upstream cancellation task.
+    // Own only pending pipes, not a lifetime-growing list of settled responses.
+    const pipeResults = await Promise.allSettled(transportPipes);
+    if (transportPipeFailed || pipeResults.some((result) => result.status === 'rejected'))
+      cleanupFailed = true;
+    try {
+      await segmentStores?.dispose();
+    } catch {
+      cleanupFailed = true;
+    }
+    if (cleanupFailed) {
+      // Cleanup errors can contain private paths or signed URLs. Keep the
+      // normalized primary failure, but never claim successful acquisition
+      // when owned cleanup alone failed. The staging owner still owns the directory.
+      try {
+        options.onDiagnostic?.('SABR_CLEANUP_FAILED', 1);
+      } catch {
+        // A diagnostic consumer cannot replace either failure.
+      }
+      // Only replace a successful return; an in-flight primary throw is preserved.
+      // eslint-disable-next-line no-unsafe-finally
+      if (!acquisitionFailed) throw new Error('SABR_CLEANUP_FAILED');
+    }
   }
 }

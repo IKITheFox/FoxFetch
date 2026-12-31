@@ -1,5 +1,6 @@
 import type { MergeJob, MergeJobPatch, MergeJobState } from './types';
 import { MERGE_SAVE_PROGRESS, projectMergeJobProgress } from './progress';
+import { advanceMergeJobRevision } from '../../shared/merge-job-revision';
 
 const TRANSITIONS: Readonly<Record<MergeJobState, readonly MergeJobState[]>> = {
   queued: ['resolving', 'cancelled'],
@@ -24,32 +25,34 @@ export class InvalidMergeJobTransitionError extends Error {
   }
 }
 
+export function isMergeJobState(value: unknown): value is MergeJobState {
+  return typeof value === 'string' && Object.hasOwn(TRANSITIONS, value);
+}
+
 export function canTransitionMergeJob(from: MergeJobState, to: MergeJobState): boolean {
-  return TRANSITIONS[from].includes(to);
+  return isMergeJobState(from) && isMergeJobState(to) && TRANSITIONS[from].includes(to);
 }
 
 /** Presentation ordering cannot depend on Date.now() resolution or clock direction. */
-export function nextMergeJobRevision(job: MergeJob): number {
-  const revision = Number.isSafeInteger(job.revision) ? (job.revision ?? 0) : 0;
-  return Math.max(0, revision) + 1;
+export function touchMergeJob(job: MergeJob, now = Date.now()): MergeJob {
+  return { ...job, ...advanceMergeJobRevision(job.revision), updatedAt: now };
 }
 
-export function touchMergeJob(job: MergeJob, now = Date.now()): MergeJob {
-  return { ...job, revision: nextMergeJobRevision(job), updatedAt: now };
+function normalizedStoredRatio(ratio: MergeJob['progress']['ratio']): number | null {
+  return ratio === null
+    ? null
+    : Math.max(0, Math.min(MERGE_SAVE_PROGRESS, Number.isFinite(ratio) ? ratio : 0));
 }
 
 function normalizedStoredProgress(progress: MergeJob['progress']): MergeJob['progress'] {
   return {
     ...progress,
-    ratio:
-      progress.ratio === null
+    ratio: normalizedStoredRatio(progress.ratio),
+    readBytes: Math.max(0, Number.isFinite(progress.readBytes) ? progress.readBytes : 0),
+    totalBytes:
+      progress.totalBytes === null
         ? null
-        : Math.max(
-            0,
-            Math.min(MERGE_SAVE_PROGRESS, Number.isFinite(progress.ratio) ? progress.ratio : 0),
-          ),
-    readBytes: Math.max(0, progress.readBytes),
-    totalBytes: progress.totalBytes === null ? null : Math.max(0, progress.totalBytes),
+        : Math.max(0, Number.isFinite(progress.totalBytes) ? progress.totalBytes : 0),
   };
 }
 
@@ -87,18 +90,21 @@ export function transitionMergeJob(
         : nextState === 'failed' || nextState === 'cancelled' || nextState === 'blocked_drm'
           ? {
               ...normalizedStoredProgress(patch.progress ?? job.progress),
-              ratio: job.progress.ratio,
+              ratio: normalizedStoredRatio(job.progress.ratio),
             }
           : normalizedStoredProgress(patch.progress ?? job.progress),
     state: nextState,
-    revision: nextMergeJobRevision(job),
+    ...advanceMergeJobRevision(job.revision),
     ...(nextState === 'queued' || nextState === 'resolving' || nextState === 'completed'
       ? { publicationPending: false }
       : {}),
     updatedAt: now,
   };
 
-  if (nextState === 'completed' && !next.outputSizeBytes) {
+  if (
+    nextState === 'completed' &&
+    (!Number.isSafeInteger(next.outputSizeBytes) || (next.outputSizeBytes ?? 0) <= 0)
+  ) {
     throw new Error('A completed merge job requires a verified outputSizeBytes value.');
   }
   if (nextState === 'blocked_drm' && next.failure?.code !== 'DRM_PROTECTED') {
@@ -121,7 +127,7 @@ export function updateMergeJobProgress(
   return {
     ...job,
     progress: projectMergeJobProgress(job.progress, progress),
-    revision: nextMergeJobRevision(job),
+    ...advanceMergeJobRevision(job.revision),
     updatedAt: now,
   };
 }

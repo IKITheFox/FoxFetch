@@ -1,5 +1,6 @@
 import { StreamerContext, VideoPlaybackAbrRequest } from 'googlevideo/protos';
 import type { YouTubePageSession } from './page-session';
+import { awaitYouTubeIdentityCheck } from './identity-check';
 
 const base64 = (bytes: Uint8Array) =>
   btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(''));
@@ -112,8 +113,25 @@ export type PlayerRequestObservation = Pick<
   'tabId' | 'frameId' | 'url' | 'method' | 'requestBody'
 > & { documentId?: string; initiator?: string };
 
+const setupObservationOwner = {};
+let setupObservationEpoch = {};
+let setupObservers = 0;
+let setupDeliveries = 0;
+let setupObservationKnown = true;
+
+/** Only the lifetime of native setup observers and their synchronous delivery. */
+export function readYouTubeSetupHistoryObservation() {
+  return {
+    owner: setupObservationOwner,
+    epoch: setupObservationEpoch,
+    settled: setupObservationKnown && setupObservers === 0 && setupDeliveries === 0,
+  };
+}
+
 /** Capture only during explicit download setup; never persist request secrets. */
 export function observeYouTubeSetupRequests(owner: { tabId: number; documentId: string }) {
+  // The listener and expiry owner must not follow mutable caller state.
+  const { tabId, documentId } = owner;
   const pending: PlayerRequestObservation[] = [];
   let consumer: ((event: PlayerRequestObservation) => void) | undefined;
   let closed = false;
@@ -124,14 +142,27 @@ export function observeYouTubeSetupRequests(owner: { tabId: number; documentId: 
   const receive = (event: chrome.webRequest.OnBeforeRequestDetails): undefined => {
     if (
       closed ||
-      event.tabId !== owner.tabId ||
-      event.documentId !== owner.documentId ||
+      event.tabId !== tabId ||
+      event.documentId !== documentId ||
       event.frameId !== 0 ||
       event.method !== 'POST'
     )
       return;
     if (consumer) {
-      consumer(event);
+      setupDeliveries++;
+      try {
+        consumer(event);
+      } catch (error) {
+        try {
+          close();
+        } catch {
+          // close has already disabled delivery and erased owned data. Preserve
+          // the consumer's primary failure if native listener removal also fails.
+        }
+        throw error;
+      } finally {
+        setupDeliveries--;
+      }
       return;
     }
     const raw = event.requestBody?.raw;
@@ -157,28 +188,68 @@ export function observeYouTubeSetupRequests(owner: { tabId: number; documentId: 
     });
     if (pending.length > 8) erase(pending.shift()!);
   };
-  chrome.webRequest.onBeforeRequest.addListener(
-    receive,
-    { urls: ['https://*.googlevideo.com/videoplayback*'] },
-    ['requestBody'],
-  );
+  setupObservers++;
+  setupObservationEpoch = {};
+  try {
+    chrome.webRequest.onBeforeRequest.addListener(
+      receive,
+      { urls: ['https://*.googlevideo.com/videoplayback*'] },
+      ['requestBody'],
+    );
+  } catch (error) {
+    setupObservers--;
+    // A failing adapter cannot establish whether a native listener remains.
+    setupObservationKnown = false;
+    throw error;
+  }
   const close = () => {
     if (closed) return;
     closed = true;
-    chrome.webRequest.onBeforeRequest.removeListener(receive);
-    pending.splice(0).forEach(erase);
-    consumer = undefined;
+    try {
+      try {
+        chrome.webRequest.onBeforeRequest.removeListener(receive);
+      } finally {
+        pending.splice(0).forEach(erase);
+        consumer = undefined;
+      }
+    } catch (error) {
+      setupObservationKnown = false;
+      throw error;
+    } finally {
+      setupObservers--;
+      setupObservationEpoch = {};
+    }
   };
   return {
     close,
     listen(callback: (event: PlayerRequestObservation) => void) {
       if (closed) throw new Error('SESSION_OBSERVATION_UNAVAILABLE');
       consumer = callback;
-      for (const event of pending.splice(0)) {
+      const replay = pending.splice(0);
+      let next = 0;
+      setupDeliveries++;
+      try {
+        while (next < replay.length && !closed && consumer === callback) {
+          const event = replay[next++]!;
+          try {
+            callback(event);
+          } finally {
+            erase(event);
+          }
+        }
+      } catch (error) {
         try {
-          callback(event);
+          close();
+        } catch {
+          // Preserve the primary callback failure; replay cleanup still runs.
+        }
+        throw error;
+      } finally {
+        // close/replace/throw may stop replay before the remaining entries run.
+        try {
+          while (next < replay.length) erase(replay[next++]!);
         } finally {
-          erase(event);
+          setupDeliveries--;
         }
       }
       return close;
@@ -198,44 +269,87 @@ export async function waitForYouTubeRequestContext(
     listen?: (listener: (event: PlayerRequestObservation) => void) => () => void;
   },
 ): Promise<YouTubePageSession> {
-  options.signal.throwIfAborted();
-  await options.assertCurrent();
-  options.signal.throwIfAborted();
+  const { signal, assertCurrent, listen } = options;
+  const { tabId, documentId } = owner;
+  signal.throwIfAborted();
+  // The private, serialized metadata and callbacks belong to this one wait.
+  // No request body or source URL is written into a public or persistent store.
+  // The extractor's session and SabrFormat contract contain only scalar fields
+  // apart from clientInfo and the flat format array. Own those containers without
+  // a general-purpose deep clone on every wait.
+  const expectedSession: YouTubePageSession = {
+    ...session,
+    clientInfo: { ...session.clientInfo },
+    formats: session.formats.map((format) => ({ ...format })),
+  };
+  await awaitYouTubeIdentityCheck(signal, assertCurrent);
+  signal.throwIfAborted();
   const result = await new Promise<YouTubePageSession>((resolve, reject) => {
     let remove: (() => void) | undefined;
-    let settled = false;
+    let registrationComplete = false;
+    let finalized = false;
+    type Outcome = { value: YouTubePageSession } | { error: string };
+    let outcome: Outcome | undefined;
     let lastFailure: RequestContextFailure | undefined;
-    const hardDeadline = Date.now() + 180_000;
+    const hardDeadline = performance.now() + 180_000;
     let timer: ReturnType<typeof setTimeout>;
+    const expired = () => performance.now() >= hardDeadline;
     const schedule = (milliseconds: number) => {
       clearTimeout(timer);
       timer = setTimeout(
         () => fail(lastFailure ?? 'SESSION_CONTEXT_UNAVAILABLE'),
-        Math.max(0, Math.min(milliseconds, hardDeadline - Date.now())),
+        Math.max(0, Math.min(milliseconds, hardDeadline - performance.now())),
       );
     };
-    const cleanup = () => {
+    const finalize = () => {
+      if (!registrationComplete || finalized || !outcome) return;
+      finalized = true;
       clearTimeout(timer);
-      options.signal.removeEventListener('abort', abort);
-      remove?.();
+      let cleanupFailed = false;
+      try {
+        signal.removeEventListener('abort', abort);
+      } catch {
+        cleanupFailed = true;
+      }
+      const cleanup = remove;
+      remove = undefined;
+      try {
+        cleanup?.();
+      } catch {
+        cleanupFailed = true;
+      }
+      // A cleanup error must not leave a canceled/timed-out task pending, leak
+      // private exception text, or publish success before registration completes.
+      if ('error' in outcome) reject(new Error(outcome.error));
+      else if (cleanupFailed) reject(new Error('SESSION_OBSERVATION_UNAVAILABLE'));
+      else resolve(outcome.value);
     };
     const fail = (code: string) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error(code));
+      if (outcome || finalized) return;
+      outcome = { error: code };
+      finalize();
+    };
+    const registrationFailed = () => {
+      // A synchronously replayed candidate is not yet a published success.
+      // Preserve an earlier cancellation/failure rather than replace its reason.
+      if (!outcome || !('error' in outcome)) outcome = { error: 'SESSION_OBSERVATION_UNAVAILABLE' };
     };
     const abort = () => fail('DOWNLOAD_CANCELED');
     // Give buffered/paused players time to issue another request. Relevant
     // traffic extends the observation window, never the absolute deadline.
     schedule(60_000);
-    options.signal.addEventListener('abort', abort, { once: true });
+    signal.addEventListener('abort', abort, { once: true });
     const listener = (event: PlayerRequestObservation) => {
+      if (!outcome && !finalized && expired()) {
+        fail(lastFailure ?? 'SESSION_CONTEXT_UNAVAILABLE');
+        return;
+      }
       if (
-        settled ||
-        options.signal.aborted ||
-        event.tabId !== owner.tabId ||
-        event.documentId !== owner.documentId ||
+        outcome ||
+        finalized ||
+        signal.aborted ||
+        event.tabId !== tabId ||
+        event.documentId !== documentId ||
         event.frameId !== 0 ||
         event.method !== 'POST'
       )
@@ -278,23 +392,26 @@ export async function waitForYouTubeRequestContext(
         }
         let bound: YouTubePageSession | undefined;
         try {
-          bound = bindYouTubeRequestContext(session, bytes, event.url, (reason) => {
+          bound = bindYouTubeRequestContext(expectedSession, bytes, event.url, (reason) => {
             lastFailure = reason;
           });
         } finally {
           bytes.fill(0);
         }
         if (!bound) return;
-        settled = true;
-        cleanup();
-        resolve(bound);
+        if (expired()) {
+          fail(lastFailure ?? 'SESSION_CONTEXT_UNAVAILABLE');
+          return;
+        }
+        outcome = { value: bound };
+        finalize();
       } catch {
         /* Irrelevant or malformed page traffic is not an execution error. */
       }
     };
     try {
       remove = (
-        options.listen ??
+        listen ??
         ((callback) => {
           const receive = (event: chrome.webRequest.OnBeforeRequestDetails) => {
             callback(event);
@@ -308,13 +425,15 @@ export async function waitForYouTubeRequestContext(
           return () => chrome.webRequest.onBeforeRequest.removeListener(receive);
         })
       )(listener);
-      if (settled) remove();
     } catch {
-      fail('SESSION_OBSERVATION_UNAVAILABLE');
+      registrationFailed();
+    } finally {
+      registrationComplete = true;
+      finalize();
     }
   });
-  options.signal.throwIfAborted();
-  await options.assertCurrent();
-  options.signal.throwIfAborted();
+  signal.throwIfAborted();
+  await awaitYouTubeIdentityCheck(signal, assertCurrent);
+  signal.throwIfAborted();
   return result;
 }

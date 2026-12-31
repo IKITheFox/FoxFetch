@@ -4,26 +4,30 @@ import {
   detectIsoBmffBlobDrm,
   mergeError,
   normalizeMergeError,
+  openMergeWritable,
   prepareCapturedAudioTrack,
   type CapturedBlobProbeOptions,
   type FileSystemFileHandleLike,
 } from '../merge';
 import { inspectIsoBmffTimeline } from '../merge/iso-bmff-timeline';
+import { equalMergeBytes } from '../merge/output-blob';
 import { checkMergeAborted, withMergeDeadline } from '../merge/runtime-control';
-import type { CompletedStandardSeparateOutput, OriginalAudioTrackEvidence } from './types';
-
-const COPY_CHUNK_BYTES = 4 * 1024 * 1024;
+import { digestOriginalTrackChunk, ORIGINAL_TRACK_CHUNK_BYTES } from './original-track-digest';
+import type {
+  CompletedStandardSeparateOutput,
+  OriginalAudioTrackEvidence,
+  VerifiedSeparateFileSink,
+} from './types';
 
 /**
  * The logical deadline stops further work, but is not proof that native OPFS
- * stopped. Keep the raw promise (and late-result cleanup) owned until it settles;
+ * stopped. Keep the raw promise owned until it settles;
  * a permanently blocked native operation must be terminated by the job host.
  */
 async function ownedNativeAudioStep<T>(
   operation: Promise<T>,
   signal?: AbortSignal,
   onStop?: (reason: unknown) => Promise<void>,
-  onLateResult?: (value: T, reason: unknown) => Promise<void>,
 ): Promise<T> {
   let stopCleanup: Promise<void> | undefined;
   const stop = (reason: unknown) => {
@@ -44,30 +48,19 @@ async function ownedNativeAudioStep<T>(
     return result;
   } catch (error) {
     stop(error);
-    // Deliberately do not let the deadline race discard ownership of this
-    // promise. In particular, createWritable may allocate its handle late.
-    await operation
-      .then(
-        (value) => onLateResult?.(value, error),
-        () => undefined,
-      )
-      .catch(() => undefined);
+    await operation.catch(() => undefined);
     await stopCleanup;
     throw error;
   }
-}
-
-async function sha256(bytes: ArrayBuffer): Promise<string> {
-  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), (byte) =>
-    byte.toString(16).padStart(2, '0'),
-  ).join('');
 }
 
 /** Structural and full-packet validation; no decoder or encoder is requested. */
 export async function inspectOriginalAudioTrack(
   blob: Blob,
   options: CapturedBlobProbeOptions = {},
+  verifyChunk?: (index: number, digest: string) => void,
 ): Promise<OriginalAudioTrackEvidence> {
+  options = { ...options };
   checkMergeAborted(options.signal);
   const prepared = await prepareCapturedAudioTrack(blob, options);
   const dispose = () => prepared.input.dispose();
@@ -137,7 +130,24 @@ export async function inspectOriginalAudioTrack(
     ) {
       throw mergeError('OUTPUT_TRACK_MISMATCH', '原音轨的采样率或声道结构不完整。');
     }
+    const chunkSha256: string[] = [];
+    const hashNextChunk = async () => {
+      checkMergeAborted(options.signal);
+      const index = chunkSha256.length;
+      const offset = index * ORIGINAL_TRACK_CHUNK_BYTES;
+      const bytes = await step(blob.slice(offset, offset + ORIGINAL_TRACK_CHUNK_BYTES).arrayBuffer());
+      if (bytes.byteLength !== Math.min(ORIGINAL_TRACK_CHUNK_BYTES, blob.size - offset)) {
+        throw mergeError('OUTPUT_VERIFY_FAILED', '无法获取完整的原音轨字节以生成保真指纹。', {
+          stage: 'verify-output',
+        });
+      }
+      const digest = await step(digestOriginalTrackChunk(bytes));
+      checkMergeAborted(options.signal);
+      verifyChunk?.(index, digest);
+      chunkSha256.push(digest);
+    };
     let packetCount = 0;
+    let packetBytes = 0;
     let lastTimestamp = Number.NEGATIVE_INFINITY;
     const packets = new EncodedPacketSink(prepared.track).packets()[Symbol.asyncIterator]();
     while (true) {
@@ -158,15 +168,19 @@ export async function inspectOriginalAudioTrack(
       }
       lastTimestamp = packet.value.timestamp;
       packetCount++;
+      // Pace readback during long packet walks. Packet lengths are not file
+      // offsets or progress evidence. Always hash the next physical slice.
+      if (verifyChunk) {
+        packetBytes += packet.value.byteLength;
+        if (packetBytes >= ORIGINAL_TRACK_CHUNK_BYTES &&
+            (chunkSha256.length + 1) * ORIGINAL_TRACK_CHUNK_BYTES < blob.size) {
+          await hashNextChunk();
+          packetBytes -= ORIGINAL_TRACK_CHUNK_BYTES;
+        }
+      }
     }
     if (!packetCount) throw mergeError('OUTPUT_TRACK_MISMATCH', '原音轨没有完整可读取的音频包。');
-    const chunkSha256: string[] = [];
-    for (let offset = 0; offset < blob.size; offset += COPY_CHUNK_BYTES) {
-      checkMergeAborted(options.signal);
-      chunkSha256.push(
-        await step(sha256(await step(blob.slice(offset, offset + COPY_CHUNK_BYTES).arrayBuffer()))),
-      );
-    }
+    while (chunkSha256.length * ORIGINAL_TRACK_CHUNK_BYTES < blob.size) await hashNextChunk();
     return {
       container,
       codec,
@@ -185,9 +199,10 @@ export async function inspectOriginalAudioTrack(
 export async function exportOriginalAudioTrack(
   blob: Blob,
   handle: FileSystemFileHandleLike,
-  options: CapturedBlobProbeOptions,
+  options: CapturedBlobProbeOptions & { onVerifiedOutput?: VerifiedSeparateFileSink },
   onProgress: (ratio: number, seconds: number) => void = () => undefined,
 ): Promise<CompletedStandardSeparateOutput> {
+  options = { ...options };
   const sourceEvidence = await inspectOriginalAudioTrack(blob, options);
   let fileTarget: ReturnType<typeof createDeferredCommitFileTarget> | null = null;
   const native = <T>(operation: Promise<T>) =>
@@ -197,23 +212,23 @@ export async function exportOriginalAudioTrack(
       (reason) => fileTarget?.abort(reason) ?? Promise.resolve(),
     );
   try {
-    checkMergeAborted(options.signal);
-    const writable = await ownedNativeAudioStep(
-      handle.createWritable(),
-      options.signal,
-      undefined,
-      (late, reason) => late.abort(reason),
-    );
-    fileTarget = createDeferredCommitFileTarget(writable);
+    const writable = await openMergeWritable(handle, options.signal, 'storage');
+    // The outer operation already owns this write's deadline and native stop.
+    fileTarget = createDeferredCommitFileTarget(writable, undefined, { enforceWriteDeadline: false });
     checkMergeAborted(options.signal);
     const writer = fileTarget.stream.getWriter();
     try {
-      for (let offset = 0; offset < blob.size; offset += COPY_CHUNK_BYTES) {
+      for (let offset = 0; offset < blob.size; offset += ORIGINAL_TRACK_CHUNK_BYTES) {
         checkMergeAborted(options.signal);
         const data = new Uint8Array(
-          await native(blob.slice(offset, offset + COPY_CHUNK_BYTES).arrayBuffer()),
+          await native(blob.slice(offset, offset + ORIGINAL_TRACK_CHUNK_BYTES).arrayBuffer()),
         );
         checkMergeAborted(options.signal);
+        if (data.byteLength !== Math.min(ORIGINAL_TRACK_CHUNK_BYTES, blob.size - offset)) {
+          throw mergeError('OUTPUT_WRITE_FAILED', '无法读取完整的原音轨字节以写入文件。', {
+            stage: 'saving',
+          });
+        }
         await native(writer.write({ type: 'write', position: offset, data }));
         onProgress(Math.min(1, (offset + data.length) / blob.size), 0);
       }
@@ -221,6 +236,8 @@ export async function exportOriginalAudioTrack(
     } catch (error) {
       await ownedNativeAudioStep(writer.abort(error)).catch(() => undefined);
       throw error;
+    } finally {
+      writer.releaseLock();
     }
     checkMergeAborted(options.signal);
     await native(fileTarget.commit());
@@ -232,20 +249,22 @@ export async function exportOriginalAudioTrack(
         'OUTPUT_SIZE_MISMATCH',
         '写入后的音频大小与原始音频不一致，未生成可保存的文件。',
       );
-    for (let offset = 0; offset < blob.size; offset += COPY_CHUNK_BYTES) {
+    for (let offset = 0; offset < blob.size; offset += ORIGINAL_TRACK_CHUNK_BYTES) {
       checkMergeAborted(options.signal);
       const [sourceBytes, outputBytes] = await native(
         Promise.all([
-          blob.slice(offset, offset + COPY_CHUNK_BYTES).arrayBuffer(),
-          file.slice(offset, offset + COPY_CHUNK_BYTES).arrayBuffer(),
+          blob.slice(offset, offset + ORIGINAL_TRACK_CHUNK_BYTES).arrayBuffer(),
+          file.slice(offset, offset + ORIGINAL_TRACK_CHUNK_BYTES).arrayBuffer(),
         ]),
       );
-      const source = new Uint8Array(sourceBytes);
-      const output = new Uint8Array(outputBytes);
-      if (source.length !== output.length || !source.every((byte, index) => byte === output[index]))
+      if (
+        sourceBytes.byteLength !== Math.min(ORIGINAL_TRACK_CHUNK_BYTES, blob.size - offset) ||
+        !equalMergeBytes(new Uint8Array(sourceBytes), new Uint8Array(outputBytes))
+      )
         throw mergeError(
           'OUTPUT_VERIFY_FAILED',
           '写入后的音频内容与原始音频不一致，未生成可保存的文件。',
+          { stage: 'verify-output' },
         );
     }
     const outputEvidence = await inspectOriginalAudioTrack(file, options);
@@ -255,6 +274,7 @@ export async function exportOriginalAudioTrack(
         '写入后的音频结构或内容与原始音频不一致，未生成可保存的文件。',
       );
     checkMergeAborted(options.signal);
+    options.onVerifiedOutput?.('audio', file);
     return {
       status: 'completed',
       kind: 'audio',

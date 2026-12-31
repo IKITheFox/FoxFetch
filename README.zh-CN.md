@@ -12,20 +12,18 @@
 
 [English](README.md) | 简体中文
 
-[从 Chrome 应用商店安装](https://chromewebstore.google.com/detail/mlmnnlljhfaegjijgmmndobijombnkil?utm_source=item-share-cb) · [下载 v1.0.2 Beta ZIP](https://github.com/IKITheFox/FoxFetch/releases/tag/v1.0.2-Beta) · [反馈问题](https://github.com/IKITheFox/FoxFetch/issues/new/choose) · [更新日志](CHANGELOG.md)
+[从 Chrome 应用商店安装](https://chromewebstore.google.com/detail/mlmnnlljhfaegjijgmmndobijombnkil?utm_source=item-share-cb) · [下载 v1.0.3 Beta ZIP](https://github.com/IKITheFox/FoxFetch/releases/tag/v1.0.3-Beta) · [反馈问题](https://github.com/IKITheFox/FoxFetch/issues/new/choose) · [更新日志](CHANGELOG.md)
 
 FoxFetch 基于 Manifest V3，将媒体资源侧边栏与浮动播放控制器整合在一起，用于识别受支持页面中的视频、音频和图片，并保存你拥有或获准下载的内容。
 
-**当前状态：** GitHub 发布版本为 v1.0.2 Beta，已标记为 Latest。可通过 Chrome 应用商店安装，或使用 GitHub ZIP 手动安装；商店可用版本以商店页面为准。版本名称仍保留 Beta；Latest 标记不代表已完成真实网站验收。
+**当前状态**　GitHub 预发布版为 v1.0.3 Beta。Chrome 应用商店可用版本以商店页面为准。
 
-## v1.0.2 Beta 更新
+## v1.0.3 Beta 更新
 
-- 大型内嵌图片正文不再写入会话资源列表和下载历史，为媒体识别与下载状态保留空间。
-- 使用页面绑定的轻量引用，按需生成缩略图、读取原图下载。原图失效时需要刷新或重新扫描来源页面。
-- 迁移旧内嵌图片记录，增加会话存储容量保护。
-- 包含受限视口下的设置浮窗布局修复。保存或取消后底部仍留白属于已知后续问题，本版尚未修复。
+- 修复 Chrome 提前完成下载且会话写入失败时，默认保存任务可能停在校验中的问题。
+- 改进哔哩哔哩多标签换集识别和关闭标签后的数据释放。
 
-验证情况：1900 项单元测试、4 项隔离浏览器测试、类型检查与生产构建通过。问题设备上真实登录网站的下载及合并输出仍待验收。详细变更和限制见[更新日志](CHANGELOG.md)。
+哔哩哔哩阶段验收已验证登录态下载、H.264/AAC 成品播放和三点跳转。原 HEVC 专项未通过，设置页首次打开耗时和静置后内存增长仍需跟踪。本版不含后续 YouTube 开发改动。改版号后已通过类型检查、生产构建和 ZIP 校验，真实播放验证使用改版号前的验收构建。
 
 ## 功能
 
@@ -49,7 +47,7 @@ FoxFetch 基于 Manifest V3，将媒体资源侧边栏与浮动播放控制器�
 
 ### 方式一：直接拖入 ZIP
 
-1. 打开 [v1.0.2 Beta 发布页](https://github.com/IKITheFox/FoxFetch/releases/tag/v1.0.2-Beta)，下载 **`FoxFetch-v1.0.2-Beta-chrome.zip`**。发布附件同时提供安装说明和用于完整性校验的 `SHA256SUMS.txt`。
+1. 打开 [v1.0.3 Beta 发布页](https://github.com/IKITheFox/FoxFetch/releases/tag/v1.0.3-Beta)，下载 **`FoxFetch-v1.0.3-Beta-chrome.zip`**。发布附件同时提供安装说明和用于完整性校验的 `SHA256SUMS.txt`。
 2. 打开 `chrome://extensions/`，启用**开发者模式**。
 3. 从文件管理器将 ZIP 拖入扩展管理页面。Chrome 会自动解压，无需手动解压。
 4. 等待 FoxFetch 出现在扩展列表中，将其固定到工具栏，然后刷新媒体页面。

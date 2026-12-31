@@ -62,7 +62,10 @@ export function productTrack(
   trackId?: string,
 ): MediaProductTrack | undefined {
   if (!trackId) return undefined;
-  return [...product.videoTracks, ...product.audioTracks].find((track) => track.id === trackId);
+  return (
+    product.videoTracks.find((track) => track.id === trackId) ??
+    product.audioTracks.find((track) => track.id === trackId)
+  );
 }
 
 export function productQuality(

@@ -4,6 +4,10 @@ import { prepareYouTubeMergedOutput } from './merged-output';
 import { prepareYouTubeSeparateOutputs } from './separate-output';
 import { prepareYouTubeDirectOutput } from './direct-output';
 import type { YouTubeDirectSession } from './sources/direct-session';
+import {
+  createPrivatePreparationCleanup,
+  failWithPrivatePreparationCleanup,
+} from './preparation-cleanup';
 
 /** Worker-side preparation. Ready files are not browser download completion. */
 export async function prepareYouTubeDownload(
@@ -13,6 +17,7 @@ export async function prepareYouTubeDownload(
   mode: 'merge' | 'separate',
   options: Parameters<typeof stageYouTubeSabrSelection>[3],
 ) {
+  options = { ...options };
   options.signal.throwIfAborted();
   // Reject a changed action before allocating storage or reading any media.
   if (mode !== plan.mode || (mode === 'merge' && !plan.container))
@@ -24,15 +29,10 @@ export async function prepareYouTubeDownload(
   if ('kind' in session) throw new Error('SOURCE_NOT_ALLOWED');
   const staged = await stageYouTubeSabrSelection(plan, videoId, session, options);
   let merged: Awaited<ReturnType<typeof prepareYouTubeMergedOutput>> | undefined;
-  let disposed = false;
-  const dispose = async () => {
-    if (disposed) return;
-    // Try both owned cleanups even when one fails; a failure remains retryable.
-    const results = await Promise.allSettled([merged?.dispose(), staged.dispose()]);
-    const failure = results.find((result) => result.status === 'rejected');
-    if (failure?.status === 'rejected') throw failure.reason;
-    disposed = true;
-  };
+  const dispose = createPrivatePreparationCleanup([
+    () => merged?.dispose(),
+    () => staged.dispose(),
+  ]);
   try {
     options.signal.throwIfAborted();
     if (mode === 'merge') {
@@ -54,7 +54,6 @@ export async function prepareYouTubeDownload(
       dispose,
     };
   } catch (error) {
-    await dispose();
-    throw error;
+    return failWithPrivatePreparationCleanup(error, dispose);
   }
 }

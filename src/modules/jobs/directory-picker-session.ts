@@ -42,7 +42,13 @@ function storageKey(id: string): string {
 }
 
 function isPositiveInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
+}
+
+function withinLifetime(session: MergeDirectoryPickerSession, now: number): boolean {
+  return isPositiveInteger(now) && isPositiveInteger(session.issuedAt) &&
+    isPositiveInteger(session.expiresAt) && session.issuedAt <= now && now < session.expiresAt &&
+    session.expiresAt - session.issuedAt <= MERGE_DIRECTORY_PICKER_SESSION_TTL_MS;
 }
 
 function isSession(value: unknown): value is MergeDirectoryPickerSession {
@@ -69,6 +75,29 @@ function isSession(value: unknown): value is MergeDirectoryPickerSession {
   );
 }
 
+/** Read the picker grant within the shared handle-store write lock. */
+export async function assertActiveMergeDirectoryPickerSession(
+  storage: Pick<StorageAreaLike, 'get'>,
+  id: string,
+  popup: MergeDirectoryPickerPopupIdentity,
+  now = Date.now,
+): Promise<void> {
+  const key = storageKey(id);
+  const records = await storage.get(key);
+  const session = Object.hasOwn(records, key) ? records[key] : undefined;
+  const currentTime = now();
+  if (
+    !isSession(session) ||
+    session.id !== id ||
+    session.state !== 'active' ||
+    session.popupTabId !== popup.popupTabId ||
+    session.popupWindowId !== popup.popupWindowId ||
+    !withinLifetime(session, currentTime)
+  ) {
+    throw new Error('目录选择请求已失效，任务已停止或页面已变化。');
+  }
+}
+
 function sameOwner(
   session: MergeDirectoryPickerSession,
   owner: MergeDirectoryPickerSessionOwner,
@@ -93,22 +122,32 @@ export class MergeDirectoryPickerSessionBroker {
   private readonly revokedJobs = new Set<string>();
   private readonly revokedSessions = new Set<string>();
   private readonly writes = new Map<string, Set<Promise<void>>>();
+  private readonly mutations = new Map<string, Promise<void>>();
+  private readonly consumeFlights = new Map<string, Promise<void>>();
 
   constructor(
     private readonly storage: StorageAreaLike = budgetedSessionStorage,
     private readonly now: () => number = Date.now,
     private readonly createId: () => string = () => crypto.randomUUID(),
+    private readonly retireStagedHandle?: (id: string) => Promise<void>,
   ) {}
 
   async getOrIssue(
     owner: MergeDirectoryPickerSessionOwner,
   ): Promise<IssuedMergeDirectoryPickerSession> {
+    owner = {
+      jobId: owner.jobId,
+      sourceTabId: owner.sourceTabId,
+      sourcePageUrl: owner.sourcePageUrl,
+      mediaEpoch: owner.mediaEpoch,
+    };
     this.assertNotRevoked(owner.jobId);
     const ownerKey = `${owner.sourceTabId}\n${owner.sourcePageUrl}\n${owner.mediaEpoch}\n${owner.jobId}`;
     const existingFlight = this.issueFlights.get(ownerKey);
     if (existingFlight) {
       const result = await existingFlight;
       this.assertNotRevoked(owner.jobId, result.session.id);
+      if (!withinLifetime(result.session, this.now())) throw new Error('目录选择请求已过期，请从当前视频重新打开');
       return { session: { ...result.session }, reused: true };
     }
     const flight = this.issue(owner);
@@ -126,19 +165,22 @@ export class MergeDirectoryPickerSessionBroker {
     const sessions = await this.readAll();
     this.assertNotRevoked(owner.jobId);
     const now = this.now();
+    if (!isPositiveInteger(now) || !Number.isSafeInteger(now + MERGE_DIRECTORY_PICKER_SESSION_TTL_MS))
+      throw new Error('目录选择请求已失效，请从当前视频重新打开');
     await this.removeSessions(
       sessions.filter((session) => session.expiresAt <= now).map((session) => session.id),
     );
     this.assertNotRevoked(owner.jobId);
+    const issuedAt = this.now();
     const existing = sessions.find(
       (session) =>
-        session.expiresAt > now &&
+        withinLifetime(session, issuedAt) &&
+        !this.revokedSessions.has(session.id) &&
         (session.state === 'opening' || session.state === 'active') &&
         sameOwner(session, owner),
     );
     if (existing) return { session: { ...existing }, reused: true };
 
-    const issuedAt = now;
     const session: MergeDirectoryPickerSession = {
       id: this.createId(),
       ...owner,
@@ -154,23 +196,23 @@ export class MergeDirectoryPickerSessionBroker {
     id: string,
     popup: MergeDirectoryPickerPopupIdentity,
   ): Promise<MergeDirectoryPickerSession> {
-    const session = await this.requireLive(id, false);
-    if (session.state !== 'opening') {
-      throw new Error('本次目录选择已使用或已失效，请重新选择。');
-    }
-    const bound: MergeDirectoryPickerSession = {
-      ...session,
-      ...popup,
-      state: 'active',
-    };
-    await this.writeLive(bound);
-    return { ...bound };
+    popup = { popupWindowId: popup.popupWindowId, popupTabId: popup.popupTabId };
+    return this.mutate(id, async () => {
+      const session = await this.requireLive(id, false);
+      if (session.state !== 'opening') {
+        throw new Error('本次目录选择已使用或已失效，请重新选择。');
+      }
+      const bound: MergeDirectoryPickerSession = { ...session, ...popup, state: 'active' };
+      await this.writeLive(bound);
+      return { ...bound };
+    });
   }
 
   async authorize(
     id: string,
     popup: MergeDirectoryPickerPopupIdentity,
   ): Promise<MergeDirectoryPickerSession> {
+    popup = { popupWindowId: popup.popupWindowId, popupTabId: popup.popupTabId };
     const session = await this.requireLive(id, true);
     if (session.state !== 'active' && session.state !== 'claimed') {
       throw new Error('目录选择尚未准备好，请稍后重试。');
@@ -186,14 +228,17 @@ export class MergeDirectoryPickerSessionBroker {
     id: string,
     popup: MergeDirectoryPickerPopupIdentity,
   ): Promise<MergeDirectoryPickerSession> {
+    popup = { popupWindowId: popup.popupWindowId, popupTabId: popup.popupTabId };
     if (this.liveClaims.has(id)) throw new Error('目录选择请求已被使用');
     this.liveClaims.add(id);
     try {
-      const session = await this.authorize(id, popup);
-      if (session.state !== 'active') throw new Error('目录选择请求已被使用');
-      const claimed: MergeDirectoryPickerSession = { ...session, state: 'claimed' };
-      await this.writeLive(claimed);
-      return { ...claimed };
+      return await this.mutate(id, async () => {
+        const session = await this.authorize(id, popup);
+        if (session.state !== 'active') throw new Error('目录选择请求已被使用');
+        const claimed: MergeDirectoryPickerSession = { ...session, state: 'claimed' };
+        await this.writeLive(claimed);
+        return { ...claimed };
+      });
     } catch (error) {
       this.liveClaims.delete(id);
       throw error;
@@ -201,38 +246,73 @@ export class MergeDirectoryPickerSessionBroker {
   }
 
   async releaseClaim(id: string): Promise<void> {
-    this.liveClaims.delete(id);
-    const session = await this.read(id);
-    if (!session || session.state !== 'claimed' || session.expiresAt <= this.now()) return;
-    await this.writeLive({ ...session, state: 'active' });
+    await this.mutate(id, async () => {
+      this.liveClaims.delete(id);
+      if (this.revokedSessions.has(id)) return;
+      const session = await this.read(id);
+      if (
+        !session ||
+        session.state !== 'claimed' ||
+        !withinLifetime(session, this.now()) ||
+        this.revokedSessions.has(id)
+      )
+        return;
+      await this.writeLive({ ...session, state: 'active' });
+    });
   }
 
   async consume(id: string): Promise<void> {
+    const existing = this.consumeFlights.get(id);
+    if (existing) return existing;
+    // Cancellation wins over work suspended in storage, before its queued
+    // terminal write. Reuse the existing tombstone, not a second lifetime cache.
+    this.revokedSessions.add(id);
     this.liveClaims.delete(id);
-    const session = await this.read(id);
-    if (!session || session.state === 'consumed') return;
-    await this.writeLive({ ...session, state: 'consumed', consumedAt: this.now() });
+    const task: Promise<void> = this.mutate(id, async () => {
+      const session = await this.read(id);
+      if (!session) return;
+      if (session.state !== 'consumed') {
+        await this.writeLive({ ...session, state: 'consumed', consumedAt: this.now() }, task);
+      }
+      if (this.retireStagedHandle) await this.retireStaging(id);
+    });
+    this.consumeFlights.set(id, task);
+    try {
+      await task;
+    } finally {
+      if (this.consumeFlights.get(id) === task) this.consumeFlights.delete(id);
+    }
   }
 
   /** Final commit must not silently succeed for an expired/cancelled grant. */
   async commitClaim(id: string, popup: MergeDirectoryPickerPopupIdentity): Promise<void> {
-    const session = await this.authorize(id, popup);
-    if (!this.liveClaims.has(id) || session.state !== 'claimed') {
-      throw new Error('目录选择请求已失效，原保存位置未更改。');
-    }
-    await this.writeLive({ ...session, state: 'consumed', consumedAt: this.now() });
-    this.liveClaims.delete(id);
+    popup = { popupWindowId: popup.popupWindowId, popupTabId: popup.popupTabId };
+    await this.mutate(id, async () => {
+      const session = await this.authorize(id, popup);
+      if (!this.liveClaims.has(id) || session.state !== 'claimed') {
+        throw new Error('目录选择请求已失效，原保存位置未更改。');
+      }
+      await this.writeLive({ ...session, state: 'consumed', consumedAt: this.now() });
+      this.liveClaims.delete(id);
+    });
   }
 
   async consumePopupWindow(popupWindowId: number): Promise<void> {
     const sessions = await this.readAll();
-    await Promise.all(
-      sessions
-        .filter(
-          (session) => session.popupWindowId === popupWindowId && session.state !== 'consumed',
-        )
-        .map((session) => this.consume(session.id)),
-    );
+    const consumptions = sessions
+      .filter(
+        (session) =>
+          session.popupWindowId === popupWindowId &&
+          (session.state !== 'consumed' || this.retireStagedHandle !== undefined),
+      )
+      .map((session) => this.consume(session.id));
+    try {
+      await Promise.all(consumptions);
+    } catch (error) {
+      // A rejected session does not retire the terminal writes on its siblings.
+      await Promise.allSettled(consumptions);
+      throw error;
+    }
   }
 
   /** Remove all grants for a source tab and return popup windows to close. */
@@ -251,6 +331,7 @@ export class MergeDirectoryPickerSessionBroker {
   }
 
   async clearOtherOwners(owner: MergeDirectoryPickerSessionOwner): Promise<number[]> {
+    owner = { ...owner };
     const sessions = (await this.readAll()).filter(
       (session) =>
         session.sourceTabId === owner.sourceTabId &&
@@ -280,8 +361,10 @@ export class MergeDirectoryPickerSessionBroker {
 
   async remove(id: string): Promise<void> {
     this.revokedSessions.add(id);
+    this.consumeFlights.delete(id);
     this.liveClaims.delete(id);
     await this.storage.remove(storageKey(id));
+    if (this.retireStagedHandle) await this.retireStaging(id);
   }
 
   private async requireLive(
@@ -289,8 +372,10 @@ export class MergeDirectoryPickerSessionBroker {
     rejectConsumed: boolean,
   ): Promise<MergeDirectoryPickerSession> {
     const session = await this.read(id);
-    if (!session || session.expiresAt <= this.now()) {
-      if (session) await this.remove(id);
+    const now = this.now();
+    if (!session || !withinLifetime(session, now)) {
+      if (session && isPositiveInteger(now) && isPositiveInteger(session.expiresAt) &&
+          session.expiresAt <= now) await this.remove(id);
       throw new Error('目录选择请求已过期，请从当前视频重新打开');
     }
     if (rejectConsumed && session.state === 'consumed') {
@@ -306,20 +391,55 @@ export class MergeDirectoryPickerSessionBroker {
     }
   }
 
-  private async writeLive(session: MergeDirectoryPickerSession): Promise<void> {
-    this.assertNotRevoked(session.jobId, session.id);
+  private mutate<T>(id: string, operation: () => Promise<T>): Promise<T> {
+    const task = (this.mutations.get(id) ?? Promise.resolve()).then(operation);
+    const settled = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.mutations.set(id, settled);
+    void settled.then(() => {
+      if (this.mutations.get(id) === settled) this.mutations.delete(id);
+    });
+    return task;
+  }
+
+  private async writeLive(
+    session: MergeDirectoryPickerSession,
+    terminal?: Promise<void>,
+  ): Promise<void> {
+    // Explicit cancellation may retire an expired record. Issuing, claiming
+    // and committing a selection still need live ownership after storage I/O.
+    const checkLifetime = () => {
+      if (!terminal && (!isSession(session) || !withinLifetime(session, this.now())))
+        throw new Error('目录选择请求已过期，请从当前视频重新打开');
+    };
+    const assertWritable = () =>
+      this.assertNotRevoked(
+        session.jobId,
+        terminal && this.consumeFlights.get(session.id) === terminal ? undefined : session.id,
+      );
+    assertWritable();
     const writes = this.writes.get(session.jobId) ?? new Set<Promise<void>>();
     this.writes.set(session.jobId, writes);
-    const task = this.storage.set({ [storageKey(session.id)]: session }).then(async () => {
-      try {
-        this.assertNotRevoked(session.jobId, session.id);
-      } catch (error) {
-        // A storage.set already in flight cannot be aborted, so remove its
-        // late result before clearJob is allowed to report settlement.
-        await this.storage.remove(storageKey(session.id));
-        throw error;
-      }
-    });
+    const task = Promise.resolve()
+      .then(() => {
+        assertWritable();
+        checkLifetime();
+        return this.storage.set({ [storageKey(session.id)]: session });
+      })
+      .then(async () => {
+        try {
+          assertWritable();
+        } catch (error) {
+          // A storage.set already in flight cannot be aborted, so remove its
+          // late result before clearJob is allowed to report settlement.
+          await this.storage.remove(storageKey(session.id));
+          if (this.retireStagedHandle) await this.retireStaging(session.id);
+          throw error;
+        }
+        checkLifetime();
+      });
     writes.add(task);
     try {
       await task;
@@ -331,14 +451,27 @@ export class MergeDirectoryPickerSessionBroker {
 
   private async read(id: string): Promise<MergeDirectoryPickerSession | undefined> {
     const value = (await this.storage.get(storageKey(id)))[storageKey(id)];
-    return isSession(value) ? value : undefined;
+    return isSession(value) && value.id === id ? value : undefined;
   }
 
   private async readAll(): Promise<MergeDirectoryPickerSession[]> {
-    const records = await this.storage.get(null);
-    return Object.entries(records).flatMap(([key, value]) =>
-      key.startsWith(MERGE_DIRECTORY_PICKER_SESSION_PREFIX) && isSession(value) ? [value] : [],
+    const select = (records: Record<string, unknown>) =>
+      Object.entries(records).flatMap(([key, value]) =>
+        key.startsWith(MERGE_DIRECTORY_PICKER_SESSION_PREFIX) &&
+        isSession(value) &&
+        key === storageKey(value.id)
+          ? [{ ...value }]
+          : [],
+      );
+    if (!this.storage.getKeys) return select(await this.storage.get(null));
+    const keys = (await this.storage.getKeys()).filter((key) =>
+      key.startsWith(MERGE_DIRECTORY_PICKER_SESSION_PREFIX),
     );
+    const sessions: MergeDirectoryPickerSession[] = [];
+    for (let offset = 0; offset < keys.length; offset += 32) {
+      sessions.push(...select(await this.storage.get(keys.slice(offset, offset + 32))));
+    }
+    return sessions;
   }
 
   private async removeSessions(ids: string[]): Promise<void> {
@@ -346,7 +479,18 @@ export class MergeDirectoryPickerSessionBroker {
     for (const id of ids) {
       this.liveClaims.delete(id);
       this.revokedSessions.add(id);
+      this.consumeFlights.delete(id);
     }
     await this.storage.remove(ids.map(storageKey));
+    if (this.retireStagedHandle) await Promise.all(ids.map((id) => this.retireStaging(id)));
+  }
+
+  private async retireStaging(id: string): Promise<void> {
+    try {
+      await this.retireStagedHandle?.(id);
+    } catch {
+      // A failed removal leaves the staged record ineligible for Worker proof.
+      // The session's durable result remains authoritative for the caller.
+    }
   }
 }

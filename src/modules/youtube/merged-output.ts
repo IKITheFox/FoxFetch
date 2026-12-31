@@ -8,6 +8,7 @@ import type { StreamTargetChunk } from 'mediabunny';
 import type { StagedYouTubeSelection } from './sources/staged-selection';
 import { verifyYouTubeTrackParameters } from './track-verification';
 import type { YouTubePreparationStage } from './preparation-stage';
+import { failWithPrivatePreparationCleanup } from './preparation-cleanup';
 
 /** Merge privately first. Publication/download completion remains the job owner's responsibility. */
 export async function prepareYouTubeMergedOutput(
@@ -19,25 +20,41 @@ export async function prepareYouTubeMergedOutput(
     onStage?: (stage: YouTubePreparationStage) => void;
   },
 ) {
-  options.signal.throwIfAborted();
-  if (staged.plan.mode !== 'merge' || !staged.plan.container)
-    throw new Error('OUTPUT_MODE_MISMATCH');
+  const { signal, root: providedRoot, onProgress, onStage } = options;
+  const { video, audio } = staged;
+  // Candidate fields are scalar; retain immutable File references, not copies of media bodies.
+  const plan = {
+    ...staged.plan,
+    video: { ...staged.plan.video },
+    ...(staged.plan.audio ? { audio: { ...staged.plan.audio } } : {}),
+  };
+  signal.throwIfAborted();
+  if (plan.mode !== 'merge' || !plan.container) throw new Error('OUTPUT_MODE_MISMATCH');
   // Recheck files at this boundary; a caller cannot grant validity by supplying a metadata object.
-  const sourceParameters = await verifyYouTubeTrackParameters(
-    staged.plan,
-    staged.video,
-    staged.audio,
-    options.signal,
-  );
-  const root = options.root ?? (await navigator.storage.getDirectory());
-  const name = `youtube-merged-${crypto.randomUUID()}.${staged.plan.container}`;
+  const sourceParameters = await verifyYouTubeTrackParameters(plan, video, audio, signal);
+  signal.throwIfAborted();
+  const root = providedRoot ?? (await navigator.storage.getDirectory());
+  signal.throwIfAborted();
+  const name = `youtube-merged-${crypto.randomUUID()}.${plan.container}`;
   const fileHandle = await root.getFileHandle(name, { create: true });
   let removed = false;
-  const dispose = async () => {
-    if (!removed) {
-      await root.removeEntry(name);
-      removed = true;
-    }
+  let removing: Promise<void> | undefined;
+  const dispose = (): Promise<void> => {
+    if (removed) return Promise.resolve();
+    if (removing) return removing;
+    // Publish ownership before entering native code, and retain failures as retryable.
+    removing = Promise.resolve()
+      .then(() => root.removeEntry(name))
+      .catch((error: unknown) => {
+        if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error;
+      })
+      .then(() => {
+        removed = true;
+      })
+      .finally(() => {
+        removing = undefined;
+      });
+    return removing;
   };
   const handle: FileSystemFileHandleLike = {
     name,
@@ -55,34 +72,42 @@ export async function prepareYouTubeMergedOutput(
     },
   };
   try {
-    options.onStage?.('merging');
+    signal.throwIfAborted();
+    onStage?.('merging');
+    signal.throwIfAborted();
+    let file: File | undefined;
     const result = await remuxStagedBlobsToFile(
-      staged.video,
-      staged.audio,
+      video,
+      audio,
       handle,
-      staged.video.size + staged.audio.size,
+      video.size + audio.size,
       {
-        signal: options.signal,
-        preferredContainer: staged.plan.container,
-        videoStreamIdentity: staged.plan.videoId,
-        audioStreamIdentity: staged.plan.videoId,
+        signal,
+        outputDisposition: 'temporary',
+        preferredContainer: plan.container,
+        videoStreamIdentity: plan.videoId,
+        audioStreamIdentity: plan.videoId,
         // Explicitly preserve unknown too; container defaults must not assign a language.
         audioLanguageCode: sourceParameters.audioLanguage || 'und',
-        ...(options.onProgress ? { onProgress: options.onProgress } : {}),
+        ...(onProgress ? { onProgress } : {}),
+      },
+      (verified) => {
+        signal.throwIfAborted();
+        // Keep the verified native backing after the executor closes its read scope.
+        file = new File([verified], verified.name, {
+          type: verified.type,
+          lastModified: verified.lastModified,
+        });
       },
     );
-    options.signal.throwIfAborted();
-    if (result.plan.mode !== 'packet-copy' || result.plan.container !== staged.plan.container)
+    signal.throwIfAborted();
+    if (result.plan.mode !== 'packet-copy' || result.plan.container !== plan.container)
       throw new Error('OUTPUT_SELECTION_MISMATCH');
-    const file = await fileHandle.getFile();
-    options.onStage?.('verifying-output');
-    const parameters = await verifyYouTubeTrackParameters(
-      staged.plan,
-      file,
-      file,
-      options.signal,
-      'merged',
-    );
+    if (!file) throw new Error('OUTPUT_READBACK_FAILED');
+    onStage?.('verifying-output');
+    signal.throwIfAborted();
+    const parameters = await verifyYouTubeTrackParameters(plan, file, file, signal, 'merged');
+    signal.throwIfAborted();
     if ((parameters.audioLanguage || 'und') !== (sourceParameters.audioLanguage || 'und'))
       throw new Error('OUTPUT_SELECTION_MISMATCH');
     // Compare the actual full-file rate and packet count before/after remux.
@@ -101,7 +126,6 @@ export async function prepareYouTubeMergedOutput(
       throw new Error('OUTPUT_FRAME_RATE_MISMATCH');
     return { file, result, parameters, dispose };
   } catch (error) {
-    await dispose();
-    throw error;
+    return failWithPrivatePreparationCleanup(error, dispose);
   }
 }

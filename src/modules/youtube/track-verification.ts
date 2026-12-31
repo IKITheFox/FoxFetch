@@ -1,4 +1,5 @@
 import { ALL_FORMATS, BlobSource, EncodedPacketSink, Input } from 'mediabunny';
+import { withBlobReadScope } from '../merge/blob-read-scope';
 import type { YouTubeSelectionPlan } from './selection';
 
 /** Actual file metadata, not copied from the manifest or filename. */
@@ -15,12 +16,15 @@ export interface YouTubeTrackVerification {
   completePlaybackVerified: false;
 }
 
+type TrackFormatObserver = (videoFormat: string, audioFormat: string) => void;
+
 export async function verifyYouTubeTrackParameters(
   plan: YouTubeSelectionPlan,
   videoBlob: Blob,
   audioBlob: Blob,
   signal: AbortSignal,
   mode: 'separate' | 'merged' = 'separate',
+  onFormats?: TrackFormatObserver,
 ): Promise<YouTubeTrackVerification> {
   signal.throwIfAborted();
   if (mode === 'merged' && (plan.mode !== 'merge' || !plan.container))
@@ -28,33 +32,50 @@ export async function verifyYouTubeTrackParameters(
   // A merged result must be one file. Otherwise two separate files could each
   // satisfy half of the checks without proving the published file has both tracks.
   if (mode === 'merged' && videoBlob !== audioBlob) throw new Error('TRACK_IDENTITY_MISMATCH');
+  return withBlobReadScope(
+    (scope) => {
+      const video = scope.own(videoBlob);
+      const audio = mode === 'merged' ? video : scope.own(audioBlob);
+      return inspectYouTubeTracks(plan, video, audio, signal, mode, onFormats);
+    },
+    () => signal.throwIfAborted(),
+  );
+}
+
+async function inspectYouTubeTracks(
+  plan: YouTubeSelectionPlan,
+  videoBlob: Blob,
+  audioBlob: Blob,
+  signal: AbortSignal,
+  mode: 'separate' | 'merged',
+  onFormats?: TrackFormatObserver,
+): Promise<YouTubeTrackVerification> {
   const videoInput = new Input({
     formats: ALL_FORMATS,
     source: new BlobSource(videoBlob, { maxCacheSize: 8 * 1024 * 1024 }),
   });
-  const audioInput = new Input({
-    formats: ALL_FORMATS,
-    source: new BlobSource(audioBlob, { maxCacheSize: 8 * 1024 * 1024 }),
-  });
-  const abort = () => {
-    videoInput.dispose();
-    audioInput.dispose();
+  let audioInput: Input | undefined;
+  const dispose = () => {
+    if (!videoInput.disposed) videoInput.dispose();
+    if (audioInput && !audioInput.disposed) audioInput.dispose();
   };
-  signal.addEventListener('abort', abort, { once: true });
+  signal.addEventListener('abort', dispose, { once: true });
   try {
-    const [videos, strayAudio, audios, strayVideo] = await Promise.all([
+    audioInput =
+      mode === 'merged'
+        ? videoInput
+        : new Input({
+            formats: ALL_FORMATS,
+            source: new BlobSource(audioBlob, { maxCacheSize: 8 * 1024 * 1024 }),
+          });
+    const [videos, audios, strayAudio, strayVideo] = await Promise.all([
       videoInput.getVideoTracks(),
-      videoInput.getAudioTracks(),
       audioInput.getAudioTracks(),
-      audioInput.getVideoTracks(),
+      mode === 'separate' ? videoInput.getAudioTracks() : [],
+      mode === 'separate' ? audioInput.getVideoTracks() : [],
     ]);
     signal.throwIfAborted();
-    if (
-      videos.length !== 1 ||
-      audios.length !== 1 ||
-      (mode === 'separate' && (strayAudio.length || strayVideo.length)) ||
-      (mode === 'merged' && (strayAudio.length !== 1 || strayVideo.length !== 1))
-    )
+    if (videos.length !== 1 || audios.length !== 1 || strayAudio.length || strayVideo.length)
       throw new Error('TRACK_IDENTITY_MISMATCH');
     if (mode === 'merged' && (await videoInput.getFormat()).name.toLowerCase() !== plan.container)
       throw new Error('OUTPUT_SELECTION_MISMATCH');
@@ -103,6 +124,13 @@ export async function verifyYouTubeTrackParameters(
       averagePacketRate <= 0
     )
       throw new Error('VIDEO_TIMING_UNVERIFIED');
+    if (onFormats) {
+      // These inputs have already detected their formats during track enumeration.
+      const videoFormat = await videoInput.getFormat();
+      const audioFormat = audioInput === videoInput ? videoFormat : await audioInput.getFormat();
+      signal.throwIfAborted();
+      onFormats(videoFormat.name, audioFormat.name);
+    }
     // Language names/ISO-639 forms vary by container. Preserve this as evidence;
     // do not infer a different selected audioTrackId from a container label.
     return {
@@ -116,8 +144,7 @@ export async function verifyYouTubeTrackParameters(
       completePlaybackVerified: false,
     };
   } finally {
-    signal.removeEventListener('abort', abort);
-    videoInput.dispose();
-    audioInput.dispose();
+    signal.removeEventListener('abort', dispose);
+    dispose();
   }
 }

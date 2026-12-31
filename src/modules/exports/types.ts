@@ -4,6 +4,9 @@ import type { IsoBmffDynamicRangeEvidence, MergeFailureDetail } from '../merge';
 
 export type StandardSeparateOutputKind = 'video' | 'audio';
 
+/** The verified File is available while its read scope is open. */
+export type VerifiedSeparateFileSink = (kind: StandardSeparateOutputKind, file: File) => void;
+
 export interface OriginalAudioTrackEvidence {
   container: 'iso-bmff' | 'mp3';
   codec: 'aac' | 'mp3';
@@ -25,6 +28,8 @@ export interface StandardSeparateOutputVerification {
   sourceBytesPreserved?: true;
   dynamicRange?: IsoBmffDynamicRangeEvidence;
   originalAudio?: OriginalAudioTrackEvidence;
+  /** Digests of the exact original-video bytes verified against the source. */
+  originalVideoChunkSha256?: string[];
 }
 
 export interface CompletedStandardSeparateOutput {

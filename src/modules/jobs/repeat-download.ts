@@ -1,5 +1,6 @@
 import type { MergeJob } from './types';
 import type { MediaProduct } from '../media-products/media-products';
+import { isBilibiliMergeJob, selectBilibiliOriginalTracks } from './bilibili-source-binding';
 
 /** Completion is immutable; only current, identical logical tracks can seed a new job. */
 export function canRepeatMergeDownload(job: MergeJob): boolean {
@@ -17,18 +18,19 @@ export function canRepeatMergeDownload(job: MergeJob): boolean {
 
 export function selectRepeatTracks(job: MergeJob, products: readonly MediaProduct[]) {
   if (!canRepeatMergeDownload(job)) throw new Error('请从当前视频重新选择下载内容');
+  if (isBilibiliMergeJob(job)) return selectBilibiliOriginalTracks(job, products);
   const selection = job.repeatSelection!;
   const matches = [];
   for (const product of products) {
-    const videos = product.videoTracks.filter((track) =>
-      job.videoStreamIdentity
-        ? track.streamIdentity === job.videoStreamIdentity
-        : track.id === selection.videoTrackId,
+    const videos = product.videoTracks.filter(
+      (track) =>
+        track.id === selection.videoTrackId &&
+        (!job.videoStreamIdentity || track.streamIdentity === job.videoStreamIdentity),
     );
-    const audios = product.audioTracks.filter((track) =>
-      job.audioStreamIdentity
-        ? track.streamIdentity === job.audioStreamIdentity
-        : track.id === selection.audioTrackId,
+    const audios = product.audioTracks.filter(
+      (track) =>
+        track.id === selection.audioTrackId &&
+        (!job.audioStreamIdentity || track.streamIdentity === job.audioStreamIdentity),
     );
     if (videos.length !== 1 || audios.length !== 1) continue;
     const videoTrack = videos[0]!;

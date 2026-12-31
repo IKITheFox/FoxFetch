@@ -4,7 +4,6 @@ import type { FileSystemFileHandleLike, FileSystemWritableLike } from './types';
 
 export interface PrivateMergeOutput {
   readonly handle: FileSystemFileHandleLike;
-  getBlob(): Promise<Blob>;
   remove(): Promise<void>;
 }
 
@@ -32,6 +31,7 @@ export async function cleanupStalePrivateMergeOutputs(
   if (typeof directory.entries !== 'function') return;
   const now = options.now ?? Date.now();
   const ttlMs = options.ttlMs ?? PRIVATE_OUTPUT_TTL_MS;
+  if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(ttlMs) || ttlMs < 0) return;
   for await (const [name, entry] of directory.entries()) {
     if (entry.kind !== 'file') continue;
     const match = /^dv-(\d{10,16})-[a-z0-9-]+\.mp4$/iu.exec(name);
@@ -102,15 +102,14 @@ function memoryPrivateOutput(): PrivateMergeOutput {
     async getFile() {
       if (!closed || removed)
         throw new DOMException('Temporary output is unavailable.', 'InvalidStateError');
-      return asMediaFile(new Blob([bytes.slice(0, logicalSize)], { type: 'video/mp4' }), name);
+      // Blob takes its own immutable snapshot. Pass only the logical range
+      // without allocating a second full-size JavaScript buffer.
+      return asMediaFile(new Blob([bytes.subarray(0, logicalSize)], { type: 'video/mp4' }), name);
     },
   };
 
   return {
     handle,
-    async getBlob() {
-      return handle.getFile();
-    },
     async remove() {
       removed = true;
       bytes = new Uint8Array(0);
@@ -138,10 +137,6 @@ export async function createPrivateMergeOutput(): Promise<PrivateMergeOutput> {
   const handle = nativeHandle as unknown as FileSystemFileHandleLike;
   return {
     handle,
-    async getBlob() {
-      const file = await nativeHandle.getFile();
-      return file.slice(0, file.size, 'video/mp4');
-    },
     async remove() {
       await directory.removeEntry(name).catch((error: unknown) => {
         if (error instanceof DOMException && error.name === 'NotFoundError') return;

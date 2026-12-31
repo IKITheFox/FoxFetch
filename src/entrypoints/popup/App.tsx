@@ -20,6 +20,7 @@ import { LanguageButton } from '../../components/LanguageButton';
 import { sendUiRequest, useAppSettings, useTabMedia } from '../../hooks/useExtensionApi';
 import { useTheme } from '../../hooks/useTheme';
 import { useStaticTextSelection } from '../../hooks/useStaticTextSelection';
+import { mediaActionContext, useMediaActionScope } from '../../hooks/useMediaActionScope';
 import { selectCurrentVideoTitle } from '../../modules/media-products/media-artwork';
 import {
   buildMediaProducts,
@@ -98,10 +99,10 @@ export function App() {
     openSidePanel,
   } = useTabMedia();
   const [filter, setFilter] = useState<Filter>('all');
-  const [downloadingId, setDownloadingId] = useState<string>();
+  const actions = useMediaActionScope(mediaActionContext(activeTab, state));
   const [cacheBusy, setCacheBusy] = useState(false);
   const openingView = useRef(false);
-  const [notice, setNotice] = useState<string>();
+  const { notice, setNotice } = actions;
   const [selectedQualityByProduct, setSelectedQualityByProduct] = useState<Record<string, string>>(
     {},
   );
@@ -112,6 +113,7 @@ export function App() {
     [state],
   );
   const pageUrl = state?.pageUrl || activeTab?.url;
+  const providerIdentity = state?.providerIdentity;
   const pageTitle = ownedPageTitle(
     selectCurrentVideoTitle(state) || state?.pageTitle || activeTab?.title || uiText('E0052'),
     pageUrl,
@@ -127,6 +129,7 @@ export function App() {
         ? buildMediaProducts(assets, {
             pageUrl,
             pageTitle,
+            ...(providerIdentity != null && { providerIdentity }),
             ...(primaryVideo ? { anchor: primaryVideo } : {}),
           }).filter(
             (product) =>
@@ -134,7 +137,7 @@ export function App() {
               (product.capabilities.complete || product.capabilities.videoOnly),
           )
         : [],
-    [assets, pageTitle, pageUrl, primaryVideo],
+    [assets, pageTitle, pageUrl, primaryVideo, providerIdentity],
   );
   const productAssetIds = useMemo(
     () =>
@@ -155,11 +158,12 @@ export function App() {
               !productAssetIds.has(asset.id) &&
               isTrustedMediaAssetForDisplay(asset, {
                 pageUrl,
+                ...(providerIdentity != null && { providerIdentity }),
                 ...(primaryVideo ? { anchor: primaryVideo } : {}),
               }),
           )
         : [],
-    [assets, pageUrl, primaryVideo, productAssetIds],
+    [assets, pageUrl, primaryVideo, productAssetIds, providerIdentity],
   );
   const counts = useMemo(
     () => ({
@@ -236,15 +240,16 @@ export function App() {
   }, [mediaProducts, scanning, state?.status]);
 
   const startDownload = async (assetId: string) => {
-    setDownloadingId(assetId);
+    const action = actions.begin([`asset:${assetId}`]);
+    if (!action) return;
     setNotice(undefined);
     try {
       await download([assetId]);
-      setNotice(uiText('E0462'));
+      if (action.isCurrent()) setNotice(uiText('E0462'));
     } catch {
       // The hook exposes a user-facing error.
     } finally {
-      setDownloadingId(undefined);
+      action.finish();
     }
   };
 
@@ -261,7 +266,8 @@ export function App() {
       return;
     }
 
-    setDownloadingId(product.id);
+    const action = actions.begin([`product:${product.id}`]);
+    if (!action) return;
     setNotice(undefined);
     try {
       const result = await downloadMediaProduct(
@@ -272,23 +278,25 @@ export function App() {
         selection.qualityId,
         selection.videoTrackId,
       );
-      setNotice(
-        result.mode === 'merge'
-          ? uiText('E0464')
-          : mode === 'audio'
-            ? uiText('E0465')
-            : mode === 'video'
-              ? uiText('E0466')
-              : uiText('E0467'),
-      );
+      if (action.isCurrent())
+        setNotice(
+          result.mode === 'merge'
+            ? uiText('E0464')
+            : mode === 'audio'
+              ? uiText('E0465')
+              : mode === 'video'
+                ? uiText('E0466')
+                : uiText('E0467'),
+        );
     } catch {
       // The hook exposes a user-facing error.
     } finally {
-      setDownloadingId(undefined);
+      action.finish();
     }
   };
 
   const openOptions = async () => {
+    setError(undefined);
     try {
       const result = await sendUiRequest<{ opened: boolean }>({
         type: 'OPEN_OPTIONS',
@@ -465,7 +473,7 @@ export function App() {
                   key={presentation.id}
                   {...presentation}
                   platform={product.provider}
-                  loading={downloadingId === product.id}
+                  loading={actions.isPending(`product:${product.id}`)}
                   onDownload={(mode) => startProductDownload(product, mode, selectedQualityId)}
                 />
               ) : (
@@ -485,6 +493,7 @@ export function App() {
               <MediaCard
                 key={asset.id}
                 asset={asset}
+                downloading={actions.isPending(`asset:${asset.id}`)}
                 compact
                 {...(asset.downloadable
                   ? { onDownload: () => void startDownload(asset.id) }
@@ -549,7 +558,7 @@ export function App() {
           </Button>
         </div>
       </footer>
-      {downloadingId ? (
+      {actions.busy ? (
         <span className="sr-only" role="status">
           {' '}
           {uiText('E0487')}{' '}

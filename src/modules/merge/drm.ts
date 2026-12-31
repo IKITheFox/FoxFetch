@@ -1,9 +1,11 @@
 import type { Box } from 'mp4box';
 import type { DrmSignal } from './types';
-import { createTimedMergeFetch } from './runtime-control';
+import { mergeError } from './errors';
+import { checkMergeAborted, createTimedMergeFetch } from './runtime-control';
 
 const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
+const MAX_TOTAL_CAPTURE_BYTES = 16 * 1024 * 1024;
 
 export interface CapturedIsoBmffRange {
   bytes: ArrayBuffer;
@@ -104,35 +106,65 @@ function isIsoBmffResponse(url: string, response: Response): boolean {
   );
 }
 
-async function readLimited(response: Response, limit: number): Promise<Uint8Array> {
+function rejectOversizedManifest(): never {
+  throw mergeError('SOURCE_UNREADABLE', '媒体清单超过可完整检查的大小，已停止处理。', {
+    stage: 'media-metadata',
+    canDownloadSeparately: false,
+  });
+}
+
+async function readLimited(
+  response: Response,
+  limit: number,
+  inspectManifest?: (bytes: Uint8Array<ArrayBuffer>) => void,
+): Promise<Uint8Array<ArrayBuffer>> {
   const reader = response.body?.getReader();
   if (!reader) return new Uint8Array();
 
-  const parts: Uint8Array[] = [];
+  // Coalesce tiny chunks incrementally rather than retaining one object
+  // per byte. An MP4 range still needs only its bounded prefix.
+  let bytes = new Uint8Array(0);
   let total = 0;
   try {
     while (total < limit) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (!value.byteLength) continue;
       const remaining = limit - total;
       const chunk = value.byteLength > remaining ? value.subarray(0, remaining) : value;
-      parts.push(chunk);
+      if (bytes.length < total + chunk.length) {
+        const next = new Uint8Array(Math.min(limit, Math.max(total + chunk.length, bytes.length * 2, 4096)));
+        next.set(bytes);
+        bytes = next;
+      }
+      bytes.set(chunk, total);
       total += chunk.byteLength;
-      if (value.byteLength > remaining) break;
+      if (value.byteLength > remaining) {
+        if (inspectManifest) rejectOversizedManifest();
+        break;
+      }
     }
+    const exact = bytes.length === total ? bytes : bytes.slice(0, total);
+    if (inspectManifest) {
+      // Refuse known protection immediately, including at the exact limit
+      // when the peer has not yet delivered an EOF.
+      inspectManifest(exact);
+      if (total === limit) {
+        for (;;) {
+          const next = await reader.read();
+          if (next.done) break;
+          if (next.value.byteLength) rejectOversizedManifest();
+        }
+      }
+    }
+    return exact;
   } finally {
     // A cloned Response uses a tee'd stream. Awaiting cancellation can wait for the untouched
     // original branch and deadlock guardedFetch before it has a chance to return that branch.
     void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
   }
 
-  const joined = new Uint8Array(total);
-  let offset = 0;
-  for (const part of parts) {
-    joined.set(part, offset);
-    offset += part.byteLength;
-  }
-  return joined;
 }
 
 function responseRangeStart(response: Response): number {
@@ -143,22 +175,6 @@ function responseRangeStart(response: Response): number {
 
 function inputUrl(input: RequestInfo | URL): string {
   return input instanceof Request ? input.url : String(input);
-}
-
-function combineAbortSignals(
-  first: AbortSignal | null | undefined,
-  second?: AbortSignal,
-): AbortSignal | undefined {
-  if (!first) return second;
-  if (!second) return first;
-  if (first.aborted) return first;
-  if (second.aborted) return second;
-
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  first.addEventListener('abort', abort, { once: true });
-  second.addEventListener('abort', abort, { once: true });
-  return controller.signal;
 }
 
 function visitBoxTree(root: Box[], BoxClass: typeof Box): Set<string> {
@@ -241,66 +257,131 @@ export function createGuardedFetchInspector(
     onReadBytes?: (bytes: number) => void;
   } = {},
 ): GuardedFetchInspector {
+  const { fetchFn, signal, onReadBytes } = options;
   const baseFetch = createTimedMergeFetch(
-    options.fetchFn ?? globalThis.fetch.bind(globalThis),
-    options.signal,
-    options.onReadBytes,
+    fetchFn ?? globalThis.fetch.bind(globalThis),
+    signal,
+    onReadBytes,
   );
   const signals = new Set<DrmSignal>();
   const capturedRanges: CapturedIsoBmffRange[] = [];
   let captureIsoBmff = true;
   let capturedBytes = 0;
+  let reservedBytes = 0;
+  const captures = new Set<Promise<void>>();
+  const probingFetches = new Set<Promise<Response>>();
+  let finalizing: Promise<void> | undefined;
   let failureHttpStatus: number | undefined;
 
-  const guardedFetch: typeof fetch = async (input, init) => {
-    if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    const signal = combineAbortSignals(init?.signal, options.signal);
-    const response = await baseFetch(input, { ...init, ...(signal ? { signal } : {}) });
+  const captureResponse = async (response: Response) => {
+    // Reserve before the first await. Other requests must account for bytes
+    // still being read, not just previously completed ranges. If reservations
+    // fill the budget, wait for unused space instead of skipping a small init.
+    let budget: number;
+    while (true) {
+      budget = Math.min(MAX_CAPTURE_BYTES, MAX_TOTAL_CAPTURE_BYTES - capturedBytes - reservedBytes);
+      if (budget > 0) break;
+      if (captures.size === 0) return;
+      await Promise.race(captures);
+    }
+    reservedBytes += budget;
+    let release!: () => void;
+    const settled = new Promise<void>((resolve) => (release = resolve));
+    captures.add(settled);
+    try {
+      const bytes = await readLimited(response.clone(), budget);
+      if (bytes.byteLength > 0) {
+        // readLimited already returns an owned, exact-sized buffer.
+        capturedRanges.push({ bytes: bytes.buffer, fileStart: responseRangeStart(response) });
+        capturedBytes += bytes.byteLength;
+      }
+    } finally {
+      reservedBytes -= budget;
+      captures.delete(settled);
+      release();
+    }
+  };
+
+  const performFetch = async (
+    input: RequestInfo | URL,
+    init: RequestInit | undefined,
+    captureEligible: boolean,
+  ): Promise<Response> => {
+    checkMergeAborted(signal);
     const url = inputUrl(input);
+    // The timed transport already owns caller + effective Request/init signal
+    // composition, including teardown. A second bridge would retain parents
+    // and could replace the Request signal before the transport sees it.
+    const response = await baseFetch(input, init);
 
     if (response.ok) failureHttpStatus = undefined;
     else if (Number.isInteger(response.status) && response.status >= 400) {
       failureHttpStatus = response.status;
     }
 
-    if (response.ok && isManifestResponse(url, response)) {
-      const declaredLength = Number(response.headers.get('content-length'));
-      if (Number.isFinite(declaredLength) && declaredLength > MAX_MANIFEST_BYTES) {
-        return response;
+    try {
+      if (response.ok && isManifestResponse(url, response)) {
+        const declaredLength = Number(response.headers.get('content-length'));
+        if (Number.isFinite(declaredLength) && declaredLength > MAX_MANIFEST_BYTES) {
+          rejectOversizedManifest();
+        }
+        await readLimited(response.clone(), MAX_MANIFEST_BYTES, bytes => {
+          const manifestSignals = detectManifestDrm(new TextDecoder().decode(bytes));
+          for (const signalName of manifestSignals) signals.add(signalName);
+          if (manifestSignals.length > 0) throw new ProtectedMediaDetectedError(manifestSignals);
+        });
+      } else if (response.ok && captureEligible && isIsoBmffResponse(url, response)) {
+        await captureResponse(response);
       }
-      const bytes = await readLimited(response.clone(), MAX_MANIFEST_BYTES);
-      const text = new TextDecoder().decode(bytes);
-      const manifestSignals = detectManifestDrm(text);
-      for (const signalName of manifestSignals) signals.add(signalName);
-      if (manifestSignals.length > 0) throw new ProtectedMediaDetectedError(manifestSignals);
-    } else if (response.ok && captureIsoBmff && isIsoBmffResponse(url, response)) {
-      const remainingCaptureBudget = Math.max(0, 16 * 1024 * 1024 - capturedBytes);
-      const bytes = await readLimited(
-        response.clone(),
-        Math.min(MAX_CAPTURE_BYTES, remainingCaptureBudget),
-      );
-      const copy = new ArrayBuffer(bytes.byteLength);
-      new Uint8Array(copy).set(bytes);
-      capturedRanges.push({
-        bytes: copy,
-        fileStart: responseRangeStart(response),
-      });
-      capturedBytes += copy.byteLength;
-    }
 
-    return response;
+      return response;
+    } catch (error) {
+      // Inspection owns the original branch until it returns it to the caller.
+      // Its clone was already cancelled; release the unreturned branch too.
+      void response.body?.cancel(error).catch(() => undefined);
+      throw error;
+    }
+  };
+
+  const guardedFetch: typeof fetch = (input, init) => {
+    const captureEligible = captureIsoBmff;
+    const pending = performFetch(input, init, captureEligible);
+    if (captureEligible) {
+      probingFetches.add(pending);
+      // Handle both outcomes without creating an unobserved rejected promise.
+      void pending.then(
+        () => probingFetches.delete(pending),
+        () => probingFetches.delete(pending),
+      );
+    }
+    return pending;
   };
 
   return {
     fetch: guardedFetch,
     getFailureHttpStatus: () => failureHttpStatus,
     async getSignals() {
-      for (const signal of await detectIsoBmffDrm(capturedRanges)) signals.add(signal);
-      // Track probing has already forced the init/moov metadata to load. Continuing to retain every
-      // media range during a multi-gigabyte remux would defeat the streaming design.
-      captureIsoBmff = false;
-      capturedRanges.length = 0;
-      capturedBytes = 0;
+      if (!finalizing) {
+        // Close admission synchronously, but include every already admitted
+        // request, even if its headers/body have not arrived yet. One finalizer
+        // owns parsing and clearing; concurrent callers cannot clear its input.
+        captureIsoBmff = false;
+        const pending = [...probingFetches];
+        finalizing = (async () => {
+          try {
+            const results = await Promise.allSettled(pending);
+            const failure = results.find((result) => result.status === 'rejected');
+            if (failure) throw failure.reason;
+            for (const signal of await detectIsoBmffDrm(capturedRanges)) signals.add(signal);
+          } finally {
+            capturedRanges.length = 0;
+            capturedBytes = 0;
+          }
+        })();
+      }
+      await finalizing;
+      // Child playlists continue to add/reject DRM signals after MP4 probing;
+      // return a fresh view rather than caching a caller-mutable array.
       return uniqueSignals(signals);
     },
   };

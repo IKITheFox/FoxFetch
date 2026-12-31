@@ -2,14 +2,11 @@ import { APP_NAME, APP_NAME_EN } from '../../shared/constants';
 import { cacheFailureMessage } from './cache-failure-message';
 import { normalizeMediaTitle } from '../../shared/media-title';
 import type { ThemeMode } from '../../shared/types';
-import { sanitizeFilename } from '../../shared/utils';
-import {
-  MergeError,
-  remuxCapturedBlobsToFile,
-  type FileSystemFileHandleLike,
-  type MergeContainer,
-  type RemuxProgress,
-} from '../merge';
+import { mediaOutputFilename, sanitizeFilename } from '../../shared/utils';
+import { CAPTURED_WINDOW_MAX_INPUT_BYTES } from '../merge/captured-window-limits';
+import { MergeError } from '../merge/errors';
+import type { remuxCapturedBlobsToFile, CapturedBlobRemuxResult } from '../merge/executor';
+import type { FileSystemFileHandleLike, MergeContainer, RemuxProgress } from '../merge/types';
 import {
   buildDownloadDirectory,
   displayDownloadDirectory,
@@ -17,22 +14,29 @@ import {
 } from '../downloads/download-path';
 import {
   createMseCacheChunkStore,
+  hasMseCacheBridgeActivity,
   MemoryMseCacheChunkStore,
   type MseCacheAppendResult,
   type MseCacheChunkStore,
   type MseCacheMergeOutput,
   type MseCacheStandardTrackOutput,
   MseCacheStorageError,
+  readMseCacheBridgeHistory,
 } from './mse-cache-store';
 import type { MseTimelineUnsafeReason } from './mse-capture-main';
 import { normalizeCapturedTrackPair, type CapturedFragmentPart } from './mse-fragment-normalizer';
+import { checkMergeAborted, mergeAbortReason } from '../merge/runtime-control';
 
 /** v0.4 uses this one host for playback and cache. The capture runtime is headless. */
 export const MSE_CACHE_CAPTURE_HOST_ID = 'foxfetch-floating-controller';
 const MSE_CACHE_MAX_CHUNK_BYTES = 16 * 1024 * 1024;
 /** Bounds transient ArrayBuffers waiting for extension-origin disk ACKs. */
 const MSE_CACHE_MAX_PENDING_BYTES = 64 * 1024 * 1024;
+// Byte admission alone does not bound the promises and metadata of tiny appends.
+const MSE_CACHE_MAX_PENDING_APPENDS = 1024;
 const MSE_CACHE_MAX_TRACKS = 8;
+// A source can end before any track is announced. Bound those records too.
+const MSE_CACHE_MAX_GROUPS = 64;
 const MSE_CACHE_DRM_INSPECTION_BYTES = 8 * 1024 * 1024;
 /** Stop only after no new media data has arrived for this long. */
 const MSE_CACHE_IDLE_TIMEOUT_MS = 5 * 60_000;
@@ -93,6 +97,8 @@ export interface MseCacheCaptureSnapshot {
   downloading: boolean;
   /** A same-MediaSource video/audio pair is available for safe remuxing. */
   canMerge: boolean;
+  /** An ended window can be submitted for manual validation despite an estimated duration. */
+  manualWindowReady?: boolean;
   /** Why automatic pairing is unsafe; separate track downloads remain available. */
   mergeBlockReason?: string;
   /** True only when the best downloadable media group is demonstrably complete. */
@@ -178,17 +184,36 @@ export interface MseCacheCaptureRuntimeOptions {
 async function copyVerifiedBlobToHandle(
   blob: Blob,
   handle: FileSystemFileHandleLike,
+  signal: AbortSignal,
 ): Promise<void> {
+  checkMergeAborted(signal);
   const writable = await handle.createWritable();
+  let aborting: Promise<void> | undefined;
+  const abort = () => {
+    aborting ??= Promise.resolve()
+      .then(() => writable.abort(mergeAbortReason(signal)))
+      .catch(() => undefined);
+  };
+  signal.addEventListener('abort', abort, { once: true });
   try {
+    checkMergeAborted(signal);
     // FileSystemWritableFileStream accepts Blob directly. The merge-facing
     // abstraction narrows write() to StreamTarget chunks, so keep this final,
     // already-verified copy behind a local structural cast.
     await (writable as unknown as { write(data: Blob): Promise<void> }).write(blob);
+    checkMergeAborted(signal);
     await writable.close();
+    // close is the atomic publication boundary. If it committed successfully,
+    // a concurrent invalidation must not turn the saved file into a failure.
   } catch (error) {
-    await writable.abort(error).catch(() => undefined);
-    throw error;
+    aborting ??= Promise.resolve()
+      .then(() => writable.abort(error))
+      .catch(() => undefined);
+    throw signal.aborted ? mergeAbortReason(signal) : error;
+  } finally {
+    signal.removeEventListener('abort', abort);
+    // Retain ownership through late native write/close and rollback settlement.
+    await aborting;
   }
 }
 
@@ -212,21 +237,44 @@ interface CapturedTrack {
   bufferedEnd?: number;
   duration?: number;
   bufferedRanges: Array<{ start: number; end: number }>;
+  /** A missing range is a completion fence only, never a source of coverage. */
+  coverageOverflowEnd?: number;
+  /** An over-budget legacy message with no usable terminal time cannot prove EOS. */
+  coverageOverflowUnknown?: true;
   unsafeTimelineReasons: Set<MseTimelineUnsafeReason>;
+  appendWindow?: CapturedAppendWindow;
+  replay?: { first: number; bytes: number; endUs: number };
+}
+
+interface CapturedAppendWindow {
+  endUs: number;
+  ordinal: number;
+  routeKey: string;
+  hookGeneration: number;
 }
 
 interface CapturedGroupState {
   sourceEnded: boolean;
+  emptySourceBuffer?: boolean;
+  liveEndEvent?: number;
+  liveEndRevoked?: boolean;
+  reopeningAfter?: number;
+  archivedEndEvent?: number;
+  archivedEndRevoked?: boolean;
   unsafeTimelineReasons: Set<MseTimelineUnsafeReason>;
+  appendWindowDisqualified: boolean;
+  appendWindowEndSequences?: ReadonlyMap<string, number>;
 }
 
 interface PendingChunkMetadata {
   sequence: number;
   initPresent: boolean;
   bufferedRanges: unknown;
+  coverageOverflowEnd: unknown;
   bufferedStart: unknown;
   bufferedEnd: unknown;
   duration: unknown;
+  appendWindow?: CapturedAppendWindow;
 }
 
 interface CapturedMergeCandidate {
@@ -237,6 +285,7 @@ interface CapturedMergeCandidate {
   preferredContainer: MergeContainer;
   extension: MseCacheMergeFileOptions['extension'];
   mimeType: MseCacheMergeFileOptions['mimeType'];
+  appendWindowEndUs?: number;
 }
 
 interface CapturedMergeResolution {
@@ -271,9 +320,21 @@ interface CaptureDownloadOperation {
   id: number;
   generation: number;
   sessionId: string | undefined;
+  controller: AbortController;
+}
+
+interface CaptureControlOperation {
+  sequence: number;
+  generation: number;
+  pageUrl: string;
 }
 
 const runtimesByDocument = new WeakMap<Document, MseCacheCaptureRuntime>();
+interface DocumentWriteBudget {
+  bytes: number;
+  appends: number;
+}
+const pendingByDocument = new WeakMap<Document, DocumentWriteBudget>();
 
 /** Lets the unified dock discover a runtime created before the playback UI. */
 export function getMseCacheCaptureRuntime(doc: Document): MseCacheCaptureRuntime | undefined {
@@ -336,6 +397,7 @@ function trackKind(mime: string): 'video' | 'audio' | undefined {
 
 const MSE_TIMELINE_UNSAFE_REASONS = new Set<MseTimelineUnsafeReason>([
   'source-buffer-state-unreadable',
+  'source-buffer-observation-failed',
   'sequence-mode',
   'timestamp-offset',
   'append-window',
@@ -360,6 +422,86 @@ function unsafeTimelineReasonsFrom(message: Record<string, unknown>): MseTimelin
       ),
     ),
   ];
+}
+
+function exactMediaMicroseconds(seconds: unknown): number | undefined {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return;
+  const microseconds = Math.round(seconds * 1_000_000);
+  if (Number.isSafeInteger(microseconds) && microseconds / 1_000_000 === seconds)
+    return microseconds;
+}
+
+function hasOnlyAppendWindowReason(value: Record<string, unknown>): boolean {
+  return (
+    value.unsafeTimelineReason === 'append-window' &&
+    Array.isArray(value.unsafeTimelineReasons) &&
+    value.unsafeTimelineReasons.length === 1 &&
+    value.unsafeTimelineReasons[0] === 'append-window'
+  );
+}
+
+function readAppendWindowEnd(value: unknown): number | undefined {
+  if (!value || typeof value !== 'object') return;
+  const state = value as Record<string, unknown>;
+  if (
+    state.readable === true &&
+    state.mode === 'segments' &&
+    state.timestampOffset === 0 &&
+    state.appendWindowStart === 0
+  )
+    return exactMediaMicroseconds(state.appendWindowEnd);
+}
+
+function readCapturedAppendWindow(
+  message: Record<string, unknown>,
+  routeKey: string | undefined,
+  hookGeneration: number | undefined,
+): CapturedAppendWindow | undefined {
+  if (
+    !routeKey ||
+    hookGeneration == null ||
+    message.routeKey !== routeKey ||
+    message.hookGeneration !== hookGeneration ||
+    message.changeTypeGeneration !== 0 ||
+    !Number.isSafeInteger(message.sequence) ||
+    Number(message.sequence) < 1 ||
+    !hasOnlyAppendWindowReason(message) ||
+    !message.timeline ||
+    typeof message.timeline !== 'object'
+  )
+    return;
+  const timeline = message.timeline as Record<string, unknown>;
+  if (
+    timeline.schemaVersion !== 1 ||
+    timeline.changeTypeGeneration !== 0 ||
+    !Number.isSafeInteger(timeline.appendOrdinal) ||
+    Number(timeline.appendOrdinal) < 1 ||
+    message.initialization !== (timeline.appendOrdinal === 1) ||
+    !Array.isArray(timeline.eventsBeforeAppend) ||
+    timeline.eventsBeforeAppend.length > 0 ||
+    !hasOnlyAppendWindowReason(timeline)
+  )
+    return;
+  const endUs = readAppendWindowEnd(timeline.stateBefore);
+  if (endUs == null || endUs !== readAppendWindowEnd(timeline.stateAfter)) return;
+  return { endUs, ordinal: Number(timeline.appendOrdinal), routeKey, hookGeneration };
+}
+
+function committedAppendWindow(
+  track: CapturedTrack,
+  next: CapturedAppendWindow | undefined,
+): CapturedAppendWindow | undefined {
+  if (!next) return;
+  if (track.bytes === 0) return next.ordinal === 1 ? next : undefined;
+  const previous = track.appendWindow;
+  if (
+    previous &&
+    next.ordinal === previous.ordinal + 1 &&
+    next.endUs === previous.endUs &&
+    next.routeKey === previous.routeKey &&
+    next.hookGeneration === previous.hookGeneration
+  )
+    return next;
 }
 
 function coverageProfile(track: CapturedTrack): TrackCoverageProfile | undefined {
@@ -443,6 +585,12 @@ function continuousCoverageFromBeginning(
     end = Math.max(end, range.end);
   }
   return Math.max(0, end);
+}
+
+function coversReportedOverflow(track: CapturedTrack): boolean {
+  if (track.coverageOverflowUnknown) return false;
+  return track.coverageOverflowEnd == null ||
+    continuousCoverageFromBeginning(track.bufferedRanges) >= track.coverageOverflowEnd;
 }
 
 function pairCompatibility(video: CapturedTrack, audio: CapturedTrack): TrackPairCompatibility {
@@ -563,7 +711,9 @@ function capturedMergeCandidate(
 }
 
 function sequentialMp4TrackParts(tracks: readonly CapturedTrack[]): CapturedTrack[] | undefined {
-  if (tracks.length === 1) return [tracks[0]!];
+  // Both sides of a multi-part pairing need positive coverage, including
+  // the single companion track which may still contain only initialization.
+  if (tracks.length === 1) return coverageProfile(tracks[0]!) ? [tracks[0]!] : undefined;
   if (
     tracks.some(
       (track) =>
@@ -575,16 +725,18 @@ function sequentialMp4TrackParts(tracks: readonly CapturedTrack[]): CapturedTrac
   ) {
     return undefined;
   }
-  const ordered = [...tracks].sort((left, right) => {
-    const leftCoverage = coverageProfile(left)!;
-    const rightCoverage = coverageProfile(right)!;
-    return leftCoverage.start - rightCoverage.start || left.firstSequence - right.firstSequence;
-  });
-  let previousEnd: number | undefined;
-  let previousSequence = -1;
-  for (const track of ordered) {
+  const ordered: Array<{ track: CapturedTrack; coverage: TrackCoverageProfile }> = [];
+  for (const track of tracks) {
     const coverage = coverageProfile(track);
     if (!coverage || coverage.continuityRatio < 0.97) return undefined;
+    ordered.push({ track, coverage });
+  }
+  ordered.sort((left, right) =>
+    left.coverage.start - right.coverage.start || left.track.firstSequence - right.track.firstSequence,
+  );
+  let previousEnd: number | undefined;
+  let previousSequence = -1;
+  for (const { track, coverage } of ordered) {
     if (previousEnd != null) {
       if (track.firstSequence <= previousSequence) return undefined;
       if (Math.abs(coverage.start - previousEnd) > 0.05) return undefined;
@@ -592,7 +744,7 @@ function sequentialMp4TrackParts(tracks: readonly CapturedTrack[]): CapturedTrac
     previousEnd = coverage.end;
     previousSequence = track.firstSequence;
   }
-  return ordered;
+  return ordered.map(({ track }) => track);
 }
 
 function aggregateSequentialParts(parts: readonly CapturedTrack[]): CapturedTrack {
@@ -630,6 +782,9 @@ function sequentialChangeTypeCandidate(
 }
 
 function mergeCandidateForGroup(tracks: readonly CapturedTrack[]): CapturedMergeResolution {
+  if (!tracks.every(coversReportedOverflow)) {
+    return { reason: '媒体轨不完整，请重新选择视频。' };
+  }
   const unsafeTimelineReasons = [
     ...new Set(tracks.flatMap((track) => [...track.unsafeTimelineReasons])),
   ];
@@ -698,12 +853,18 @@ function bestCapturedMergeCandidate(
   tracks: readonly CapturedTrack[],
   completeGroupIds: ReadonlySet<string>,
   preferredGroupId?: string,
+  waitingForTarget = false,
 ): CapturedMergeResolution {
+  if (waitingForTarget || preferredGroupId != null) {
+    const selected = tracks.filter((track) => track.groupId === preferredGroupId);
+    return selected.length && !waitingForTarget
+      ? mergeCandidateForGroup(selected)
+      : { reason: '正在等待所选播放器创建 MediaSource…' };
+  }
   const resolutions = [...groupedTracks(tracks)].map(([groupId, groupTracks]) => {
     const resolution = mergeCandidateForGroup(groupTracks);
     return {
       resolution,
-      preferred: groupId === preferredGroupId,
       complete: completeGroupIds.has(groupId),
       bytes: groupTracks.reduce((total, track) => total + track.bytes, 0),
       hasBothKinds:
@@ -711,14 +872,9 @@ function bestCapturedMergeCandidate(
         groupTracks.some((track) => trackKind(track.mime) === 'audio'),
     };
   });
-  // Once MAIN has bound the selected player's blob URL, never substitute an
-  // unrelated page/ad MediaSource merely because it happens to be mergeable.
-  const preferred = resolutions.find((entry) => entry.preferred);
-  if (preferred) return preferred.resolution;
   const candidates = resolutions.filter((entry) => entry.resolution.candidate != null);
   candidates.sort(
     (left, right) =>
-      Number(right.preferred) - Number(left.preferred) ||
       Number(right.complete) - Number(left.complete) ||
       right.bytes - left.bytes,
   );
@@ -733,7 +889,6 @@ function bestCapturedMergeCandidate(
   }
   resolutions.sort(
     (left, right) =>
-      Number(right.preferred) - Number(left.preferred) ||
       Number(right.hasBothKinds) - Number(left.hasBothKinds) ||
       right.bytes - left.bytes,
   );
@@ -824,12 +979,13 @@ export class MseCacheCaptureRuntime {
     NonNullable<MseCacheChunkStore['createStandardTrackOutput']> | undefined;
   private readonly pickMergeFile:
     ((options: MseCacheMergeFileOptions) => Promise<FileSystemFileHandleLike>) | undefined;
-  private readonly remuxCapturedBlobs: typeof remuxCapturedBlobsToFile;
+  private remuxCapturedBlobs: typeof remuxCapturedBlobsToFile | undefined;
   private readonly normalizeCapturedTracks: typeof normalizeCapturedTrackPair;
   private downloadSaveAs: boolean;
   private readonly tracks = new Map<string, CapturedTrack>();
   private readonly groupStates = new Map<string, CapturedGroupState>();
   private readonly listeners = new Set<MseCacheSnapshotListener>();
+  private snapshotFailureReported = false;
   private readonly requestStartHandler: (() => void | Promise<void>) | undefined;
   private readonly requestResetAndReloadHandler: (() => void | Promise<void>) | undefined;
   private readonly shouldAutoDownload: (() => boolean) | undefined;
@@ -839,6 +995,8 @@ export class MseCacheCaptureRuntime {
   private status: MseCacheCaptureStatus = 'idle';
   private capturedBytes = 0;
   private pendingStorageBytes = 0;
+  private readonly writeBudget: DocumentWriteBudget;
+  private admissionStopped = false;
   private inspectedBytes = 0;
   private sessionId: string | undefined;
   private title = APP_NAME_EN;
@@ -863,10 +1021,16 @@ export class MseCacheCaptureRuntime {
   private boundGroupId: string | undefined;
   private waitingForTarget = false;
   private recoveryReloadRequested = false;
+  private contextReloadTimer: number | undefined;
+  private contextReloadTriggered = false;
+  private controlOperationSequence = 0;
+  private destroyed = false;
   private operationGeneration = 0;
   private downloadOperationSequence = 0;
   private activeDownloadOperation: CaptureDownloadOperation | undefined;
+  private readonly pendingDownloadSettlements = new Set<Promise<void>>();
   private storageTail: Promise<void> = Promise.resolve();
+  private pendingStorageOperations = 0;
   private storageFailure: Error | undefined;
   private storageGeneration = 0;
   private readonly autoDownloadedGroupIds = new Set<string>();
@@ -876,6 +1040,8 @@ export class MseCacheCaptureRuntime {
     options: MseCacheCaptureRuntimeOptions = {},
   ) {
     this.view = doc.defaultView ?? window;
+    this.writeBudget = pendingByDocument.get(doc) ?? { bytes: 0, appends: 0 };
+    pendingByDocument.set(doc, this.writeBudget);
     this.capacityBytes =
       options.capacityBytes == null ? undefined : Math.max(1, options.capacityBytes);
     this.ownsChunkStore = options.chunkStore == null;
@@ -913,7 +1079,7 @@ export class MseCacheCaptureRuntime {
               ],
             })
         : undefined);
-    this.remuxCapturedBlobs = options.remuxCapturedBlobs ?? remuxCapturedBlobsToFile;
+    this.remuxCapturedBlobs = options.remuxCapturedBlobs;
     this.normalizeCapturedTracks = options.normalizeCapturedTracks ?? normalizeCapturedTrackPair;
     this.requestStartHandler = options.onRequestStart;
     this.requestResetAndReloadHandler = options.onRequestResetAndReload;
@@ -922,11 +1088,18 @@ export class MseCacheCaptureRuntime {
     this.uiRequestHandler = options.onUiRequest;
     if (options.onSnapshot) this.listeners.add(options.onSnapshot);
 
-    this.view.addEventListener('message', this.handleWindowMessage);
-    this.doc.addEventListener('encrypted', this.handleEncrypted, true);
-    runtimesByDocument.get(doc)?.destroy();
-    runtimesByDocument.set(doc, this);
-    this.renderView();
+    try {
+      this.view.addEventListener('message', this.handleWindowMessage);
+      this.doc.addEventListener('encrypted', this.handleEncrypted, true);
+      runtimesByDocument.get(doc)?.destroy();
+      runtimesByDocument.set(doc, this);
+      this.renderView();
+    } catch (error) {
+      // Even a listener API can register before reporting failure. Retire this
+      // exact partial owner; never delete an earlier, still-current runtime.
+      this.destroy();
+      throw error;
+    }
   }
 
   /** Compatibility accessor: points at the unified dock once it is mounted. */
@@ -944,21 +1117,25 @@ export class MseCacheCaptureRuntime {
   }
 
   subscribe(listener: MseCacheSnapshotListener): () => void {
+    if (this.destroyed) return () => undefined;
     this.listeners.add(listener);
-    listener(this.getSnapshot());
+    this.deliverSnapshot(listener, this.getSnapshot());
     return () => this.listeners.delete(listener);
   }
 
   setUiRequestHandler(handler: MseCacheUiRequestHandler | undefined): void {
+    if (this.destroyed) return;
     this.uiRequestHandler = handler;
     if (handler && this.status !== 'idle' && !this.minimized) handler('cache');
   }
 
   applyDownloadSaveAs(saveAs: boolean): void {
+    if (this.destroyed) return;
     this.downloadSaveAs = saveAs;
   }
 
   start(options: StartMseCacheCaptureOptions): MseCacheCaptureSnapshot {
+    if (this.destroyed) return this.getSnapshot();
     const pageUrl = options.pageUrl ?? options.mediaIdentity?.pageUrl ?? this.doc.URL;
     const routeKey = mseCacheRouteKeyForUrl(pageUrl);
     const targetCandidate = options.targetSourceUrl ?? options.mediaIdentity?.sourceUrl;
@@ -1023,6 +1200,26 @@ export class MseCacheCaptureRuntime {
     return this.getSnapshot();
   }
 
+  /** No track/group projection on the detector's mutation scheduling path. */
+  hasScanActivity(): boolean {
+    return (
+      this.downloading ||
+      this.pendingStorageBytes > 0 ||
+      this.writeBudget.appends > 0 ||
+      this.pendingStorageOperations > 0 ||
+      this.pendingDownloadSettlements.size > 0 ||
+      this.status === 'starting' ||
+      this.status === 'capturing' ||
+      this.status === 'paused' ||
+      this.status === 'downloading' ||
+      hasMseCacheBridgeActivity(this.doc)
+    );
+  }
+
+  readHistoryBridgeObservation() {
+    return readMseCacheBridgeHistory(this.doc);
+  }
+
   getSnapshot(): MseCacheCaptureSnapshot {
     const groups = this.getGroupSnapshots();
     const completeGroupIds = groups.filter((group) => group.complete).map((group) => group.id);
@@ -1036,11 +1233,19 @@ export class MseCacheCaptureRuntime {
         ? this.mediaIdentity.duration
         : undefined);
     const cachedSeconds = bestGroup?.cachedSeconds ?? 0;
+    const persisted = [...this.tracks.values()].filter((track) => track.bytes > 0);
+    const completeIds = new Set(completeGroupIds);
     const mergeResolution = bestCapturedMergeCandidate(
-      [...this.tracks.values()].filter((track) => track.bytes > 0),
-      new Set(completeGroupIds),
-      this.boundGroupId,
+      persisted, completeIds, this.boundGroupId, this.waitingForTarget,
     );
+    // Keep the generic completion and auto-download predicates independent.
+    const manualWindowReady =
+      bestGroup?.sourceEnded &&
+      !bestGroup.complete &&
+      bestGroup.id === this.boundGroupId &&
+      !this.admissionStopped &&
+      !mergeResolution.candidate &&
+      this.windowMergeCandidate(persisted, completeIds, 'manual') != null;
     return {
       status: this.status,
       capturedBytes: this.capturedBytes,
@@ -1062,6 +1267,7 @@ export class MseCacheCaptureRuntime {
       filename: this.filename,
       downloading: this.downloading,
       canMerge: mergeResolution.candidate != null,
+      ...(manualWindowReady ? { manualWindowReady: true } : {}),
       ...(mergeResolution.candidate || !mergeResolution.reason
         ? {}
         : { mergeBlockReason: mergeResolution.reason }),
@@ -1090,22 +1296,36 @@ export class MseCacheCaptureRuntime {
   }
 
   applyTheme(themeMode: ThemeMode): void {
+    if (this.destroyed) return;
     this.themeMode = themeMode;
   }
 
+  /** A failed/legacy background handoff must not replace a live capture. */
+  showRestartRequired(message: string): void {
+    if (this.destroyed || this.sessionId || this.downloading || this.capturedBytes > 0) return;
+    this.status = 'reload_required';
+    this.error = message;
+    this.message = message;
+    this.renderView();
+    this.requestUi('cache');
+  }
+
   show(): void {
+    if (this.destroyed) return;
     this.minimized = false;
     this.renderView();
     this.requestUi('cache');
   }
 
   hide(): void {
+    if (this.destroyed) return;
     this.minimized = true;
     this.renderView();
     this.requestUi('launcher');
   }
 
   close(): void {
+    if (this.destroyed) return;
     this.postControl('stop');
     this.invalidateDownloadOperations();
     this.clearCaptureTimer();
@@ -1137,6 +1357,7 @@ export class MseCacheCaptureRuntime {
    * retrying the same video; navigation must not carry it into another title.
    */
   resetForNavigation(): void {
+    if (this.destroyed) return;
     this.close();
     this.view.postMessage(
       {
@@ -1157,6 +1378,7 @@ export class MseCacheCaptureRuntime {
    * longer mutate the next media session after this returns.
    */
   resetForMediaChange(identity?: string | MseCacheMediaIdentity): void {
+    if (this.destroyed) return;
     const details = typeof identity === 'string' ? undefined : identity;
     const pageUrl = details?.pageUrl ?? this.doc.URL;
     this.close();
@@ -1177,6 +1399,7 @@ export class MseCacheCaptureRuntime {
 
   /** Pause capture without discarding the current session or captured bytes. */
   pause(): MseCacheCaptureSnapshot {
+    if (this.destroyed) return this.getSnapshot();
     if (this.status !== 'capturing' && this.status !== 'starting') return this.getSnapshot();
     this.status = 'paused';
     this.postControl('pause');
@@ -1186,8 +1409,46 @@ export class MseCacheCaptureRuntime {
     return this.getSnapshot();
   }
 
+  ownsPausedRestart(sessionId: string): boolean {
+    return !this.destroyed && this.status === 'paused' && this.sessionId === sessionId;
+  }
+
+  /** A player that mounted after reload must be bound before replaying its archive. */
+  finishRestart(sessionId: string, identity?: MseCacheMediaIdentity): boolean {
+    if (!this.ownsPausedRestart(sessionId)) return false;
+    const source = identity?.sourceUrl;
+    const previous = this.mediaIdentity;
+    const matches =
+      !!identity &&
+      !!identity.elementId &&
+      identity.pageUrl === this.doc.URL &&
+      this.sessionRouteKey === mseCacheRouteKeyForUrl(this.doc.URL) &&
+      (!previous ||
+        (previous.elementId === identity.elementId &&
+          previous.frameId === identity.frameId &&
+          previous.mediaEpoch === identity.mediaEpoch &&
+          previous.sourceUrl === source)) &&
+      (!this.targetSourceUrl || this.targetSourceUrl === source);
+    this.clear();
+    if (!this.ownsPausedRestart(sessionId)) return false;
+    if (matches && source?.startsWith('blob:') && !this.targetSourceUrl) {
+      this.mediaIdentity = { ...identity };
+      this.targetSourceUrl = source;
+      this.boundGroupId = undefined;
+      this.waitingForTarget = true;
+      // A same-session start binds the new URL before MAIN releases its
+      // pending beginning replay. Do not carry the unbound acknowledgement.
+      this.hookAcknowledged = false;
+    }
+    const confirmed = matches && !!this.targetSourceUrl;
+    if (confirmed) this.markStartedAtBeginning();
+    this.resume();
+    return confirmed;
+  }
+
   /** Resume the same MAIN-world session without replaying initialization data. */
   resume(): MseCacheCaptureSnapshot {
+    if (this.destroyed) return this.getSnapshot();
     if (this.status !== 'paused' || !this.sessionId) return this.getSnapshot();
     this.status = this.hookAcknowledged && !this.waitingForTarget ? 'capturing' : 'starting';
     this.error = undefined;
@@ -1206,6 +1467,7 @@ export class MseCacheCaptureRuntime {
 
   /** Called after the selected media element has been reset and confirmed near zero. */
   markStartedAtBeginning(): MseCacheCaptureSnapshot {
+    if (this.destroyed) return this.getSnapshot();
     if (!this.sessionId) return this.getSnapshot();
     this.startedAtBeginning = true;
     this.renderView();
@@ -1213,6 +1475,7 @@ export class MseCacheCaptureRuntime {
   }
 
   clear(): void {
+    if (this.destroyed) return;
     const wasPaused = this.status === 'paused';
     const wasStarting = this.status === 'starting';
     this.invalidateDownloadOperations();
@@ -1238,38 +1501,47 @@ export class MseCacheCaptureRuntime {
   }
 
   setAutoDownload(enabled: boolean): void {
+    if (this.destroyed) return;
     if (this.autoDownload === enabled) return;
     this.autoDownload = enabled;
     this.renderView();
   }
 
   setClearAfterDownload(enabled: boolean): void {
+    if (this.destroyed) return;
     if (this.clearAfterDownload === enabled) return;
     this.clearAfterDownload = enabled;
     this.renderView();
   }
 
   setFilename(filename: string): void {
-    const normalized = filename.trim().slice(0, 180);
+    if (this.destroyed) return;
+    const normalized = filename
+      .trim()
+      .slice(0, 180)
+      .replace(/[\uD800-\uDBFF]$/u, '');
     if (!normalized || normalized === this.filename) return;
     this.filename = normalized;
     this.renderView();
   }
 
   async requestStart(): Promise<void> {
+    if (this.destroyed) return;
+    const operation = this.beginControlOperation();
     if (this.requestStartHandler) {
       try {
         await this.requestStartHandler();
         return;
       } catch (error) {
+        if (!this.isCurrentControlOperation(operation)) throw error;
         if (isExtensionContextInvalidatedError(error)) {
           this.status = 'reload_required';
           this.error = '插件刚刚更新，当前网页仍连接着旧版本脚本。';
           this.message = '插件已更新，正在刷新当前视频页以重新连接并恢复缓存功能…';
           this.minimized = false;
           this.renderView();
-          this.requestUi('cache');
-          this.reloadInvalidatedContextOnce();
+          this.requestUi('cache', operation);
+          this.reloadInvalidatedContextOnce(operation);
           throw error;
         }
         this.status = 'error';
@@ -1277,7 +1549,7 @@ export class MseCacheCaptureRuntime {
         this.message = `无法启动缓存捕获：${this.error}`;
         this.minimized = false;
         this.renderView();
-        this.requestUi('cache');
+        this.requestUi('cache', operation);
         throw error;
       }
     }
@@ -1288,6 +1560,8 @@ export class MseCacheCaptureRuntime {
   }
 
   async requestResetAndReload(): Promise<void> {
+    if (this.destroyed) return;
+    const operation = this.beginControlOperation();
     if (this.requestResetAndReloadHandler) {
       // A deliberate button click may retry after the one automatic recovery
       // attempt failed; automatic protocol/binding signals remain single-shot.
@@ -1296,28 +1570,33 @@ export class MseCacheCaptureRuntime {
         await this.requestResetAndReloadHandler();
         return;
       } catch (error) {
+        if (!this.isCurrentControlOperation(operation)) throw error;
         if (isExtensionContextInvalidatedError(error)) {
           this.status = 'reload_required';
           this.error = '插件刚刚更新，当前网页仍连接着旧版本脚本。';
           this.message = '插件已更新，正在刷新当前视频页以重新连接…';
           this.minimized = false;
           this.renderView();
-          this.requestUi('cache');
-          this.reloadInvalidatedContextOnce();
+          this.requestUi('cache', operation);
+          this.reloadInvalidatedContextOnce(operation);
           throw error;
         }
         this.error = error instanceof Error ? error.message : String(error);
         this.message = `无法刷新并重新捕获：${this.error}；现有缓存仍保留。`;
         this.minimized = false;
         this.renderView();
-        this.requestUi('cache');
+        this.requestUi('cache', operation);
         throw error;
       }
     }
     this.clear();
   }
 
-  async downloadCaptured(preferMerge = false): Promise<string[]> {
+  async downloadCaptured(
+    preferMerge = false,
+    origin: 'manual' | 'automatic' = 'manual',
+  ): Promise<string[]> {
+    if (this.destroyed) throw new DOMException('缓存运行实例已销毁。', 'AbortError');
     if (this.status === 'blocked_drm') throw new Error('DRM 媒体不能下载缓存');
     if (this.downloading) throw new Error('缓存文件正在生成，请稍候');
     const byteCapsAtClick = new Map(
@@ -1329,6 +1608,8 @@ export class MseCacheCaptureRuntime {
         .map((track) => track.groupId),
     );
     const storageBarrierAtClick = this.storageTail;
+    const clearRequested = this.clearAfterDownload;
+    const storageAtClick = this.storageGeneration;
     const snapshotPersistedTracks = (capAtClick = false): CapturedTrack[] =>
       [...this.tracks.values()]
         .filter((track) => track.bytes > 0 && (!capAtClick || byteCapsAtClick.has(track.id)))
@@ -1348,11 +1629,29 @@ export class MseCacheCaptureRuntime {
     const initialSnapshot = this.getSnapshot();
     const completeGroupIds = new Set(initialSnapshot.completeGroupIds);
     const mergeResolution = preferMerge
-      ? bestCapturedMergeCandidate(tracks, completeGroupIds, this.boundGroupId)
+      ? bestCapturedMergeCandidate(tracks, completeGroupIds, this.boundGroupId, this.waitingForTarget)
       : undefined;
-    const mergeCandidate = mergeResolution?.candidate;
+    const requestedMerge =
+      mergeResolution?.candidate ??
+      (preferMerge ? this.windowMergeCandidate(tracks, completeGroupIds, origin) : undefined);
+    const automaticEnd = origin === 'automatic' && requestedMerge
+      ? this.groupStates.get(requestedMerge.video.groupId)?.appendWindowEndSequences
+      : undefined;
+    // Even a settled storage barrier yields. A window revoked in that gap
+    // must not turn a bounded audio request into an untrimmed export.
+    const separateWindowAtClick = preferMerge
+      ? undefined
+      : this.windowMergeCandidate(tracks, completeGroupIds, origin);
+    // The end can arrive before OPFS acknowledges the final append. Remember
+    // its identity without treating pending bytes as a validated window.
+    const pendingGroupId =
+      !preferMerge && this.pendingStorageBytes > 0 ? this.boundGroupId : undefined;
+    const pendingGroup = pendingGroupId ? this.groupStates.get(pendingGroupId) : undefined;
+    const pendingEnd = pendingGroup?.unsafeTimelineReasons.has('append-window')
+      ? pendingGroup.appendWindowEndSequences
+      : undefined;
     const promptForMergeSave = this.downloadSaveAs;
-    if (preferMerge && !mergeCandidate) {
+    if (preferMerge && !requestedMerge) {
       const mergeError = new MergeError({
         code:
           tracks.some((track) => trackKind(track.mime) === 'video') &&
@@ -1382,7 +1681,12 @@ export class MseCacheCaptureRuntime {
       this.renderView();
       throw mergeError;
     }
-    if (preferMerge && !promptForMergeSave && !this.chunkStore.createMergeOutput) {
+    if (
+      preferMerge &&
+      !promptForMergeSave &&
+      !this.chunkStore.createMergeOutput &&
+      !this.chunkStore.createMergedTrackOutput
+    ) {
       const mergeError = new MergeError({
         code: 'OUTPUT_WRITE_FAILED',
         message: '后台缓存合并程序不可用，请刷新页面后重试。',
@@ -1394,18 +1698,42 @@ export class MseCacheCaptureRuntime {
       this.renderView();
       throw mergeError;
     }
+    // Queue this read before opening the picker. The existing write tail settles
+    // before any later append, even if the user leaves the picker open.
+    const pendingMerge = requestedMerge && this.pendingStorageBytes > 0
+      ? storageBarrierAtClick.then(() => {
+          if (this.storageGeneration !== storageAtClick || this.storageFailure) return;
+          const group = snapshotPersistedTracks(true).filter(
+            (track) => track.groupId === requestedMerge.video.groupId,
+          );
+          const next = mergeCandidateForGroup(group).candidate;
+          const sameParts = (before: CapturedTrack[], after: CapturedTrack[]) =>
+            before.length === after.length && before.every((part, index) => {
+              const saved = after[index]!;
+              return saved.id === part.id && saved.mime === part.mime &&
+                saved.firstSequence === part.firstSequence && saved.bytes === byteCapsAtClick.get(part.id);
+            });
+          if (
+            next && next.preferredContainer === requestedMerge.preferredContainer &&
+            sameParts(requestedMerge.videoParts, next.videoParts) &&
+            sameParts(requestedMerge.audioParts, next.audioParts)
+          ) return next;
+        }).catch(() => undefined)
+      : undefined;
     const baseName = sanitizeFilename(this.filename, sanitizeFilename(this.title, APP_NAME_EN));
-    const mergeFileName = mergeCandidate ? `${baseName}${mergeCandidate.extension}` : undefined;
+    const mergeFileName = requestedMerge
+      ? mediaOutputFilename(baseName, requestedMerge.extension, APP_NAME_EN)
+      : undefined;
     // Open the picker before the first await so the dock click retains transient activation.
     let mergeHandlePromise: Promise<FileSystemFileHandleLike> | undefined;
     try {
       mergeHandlePromise =
-        mergeCandidate && mergeFileName && promptForMergeSave && this.pickMergeFile
+        requestedMerge && mergeFileName && promptForMergeSave && this.pickMergeFile
           ? this.pickMergeFile({
               suggestedName: mergeFileName,
-              description: `${mergeCandidate.preferredContainer.toUpperCase()} 媒体文件`,
-              mimeType: mergeCandidate.mimeType,
-              extension: mergeCandidate.extension,
+              description: `${requestedMerge.preferredContainer.toUpperCase()} 媒体文件`,
+              mimeType: requestedMerge.mimeType,
+              extension: requestedMerge.extension,
             })
           : undefined;
     } catch (error) {
@@ -1420,7 +1748,13 @@ export class MseCacheCaptureRuntime {
       id: ++this.downloadOperationSequence,
       generation: this.operationGeneration,
       sessionId: this.sessionId,
+      controller: new AbortController(),
     };
+    let finishDownload!: () => void;
+    const settlement = new Promise<void>((resolve) => {
+      finishDownload = resolve;
+    });
+    this.pendingDownloadSettlements.add(settlement);
     this.activeDownloadOperation = operation;
     this.downloading = true;
     this.error = undefined;
@@ -1431,87 +1765,246 @@ export class MseCacheCaptureRuntime {
     ) {
       this.status = 'downloading';
     }
-    this.message = mergeCandidate
+    this.message = requestedMerge
       ? promptForMergeSave
         ? `正在准备 ${tracks.length} 条缓存轨道并执行安全合并；保存位置可能暂时显示 0 KB 占位，只有封装和复验成功后才会提交文件内容。`
         : `正在准备 ${tracks.length} 条缓存轨道，并将合并结果分块写入扩展专用磁盘空间…`
       : `正在准备 ${tracks.length} 条缓存轨道…`;
-    this.renderView();
-
     const filenames: string[] = [];
     const pageUrl = this.sessionPageUrl ?? this.doc.URL;
     let mergeOutput: MseCacheMergeOutput | undefined;
     const standardOutputs: MseCacheStandardTrackOutput[] = [];
-    try {
-      if (mergeCandidate && mergeFileName) {
-        const destinationHandle = mergeHandlePromise ? await mergeHandlePromise : undefined;
-        let handle = destinationHandle;
-        // A user picker grants the final destination, but the remuxer must never
-        // stream unverified bytes into that file. Prefer an extension-origin
-        // OPFS staging output whenever the production store provides one, then
-        // publish the immutable verified blob in one final copy.
-        if (operation.sessionId && this.chunkStore.createMergeOutput) {
-          mergeOutput = await this.chunkStore.createMergeOutput(
-            operation.sessionId,
-            `merge-${operation.id}-${Date.now().toString(36)}`,
-            mergeFileName,
-            mergeCandidate.mimeType,
-          );
-          handle = mergeOutput.handle;
-        }
-        if (!handle) {
-          throw new MseCacheStorageError('缓存下载状态已失效，或后台缓存合并程序不可用。', {
-            code: 'STORAGE_FAILED',
+    const sourceBlobs = new Set<Blob>();
+    const sourceReads: Promise<Blob>[] = [];
+    const metadata = (parts: readonly CapturedTrack[]) =>
+      parts.map((track) => ({
+        trackId: track.id,
+        mime: track.mime,
+        maxBytes: track.bytes,
+        firstSequence: track.firstSequence,
+      }));
+    const requireCurrentWindow = (candidate: CapturedMergeCandidate): void => {
+      // Automatic saves depend on the end that triggered them. A worker
+      // may finish after a detach, a reopen, or a replacement end.
+      if (origin === 'automatic') {
+        const id = candidate.video.groupId;
+        const group = this.groupStates.get(id);
+        if (
+          !group?.sourceEnded ||
+          group.appendWindowEndSequences !== automaticEnd ||
+          !this.getGroupSnapshots().some((snapshot) => snapshot.id === id && snapshot.complete)
+        ) {
+          throw new MergeError({
+            code: 'TIMELINE_MISMATCH',
+            message: '缓存追加窗口或选中的媒体已变化，未发布当前文件。',
+            retryable: true,
+            canDownloadSeparately: true,
           });
         }
+      }
+      if (candidate.appendWindowEndUs == null) return;
+      const live = this.windowMergeCandidate(
+        [...this.tracks.values()],
+        new Set(
+          this.getGroupSnapshots()
+            .filter((group) => group.complete)
+            .map((group) => group.id),
+        ),
+        origin,
+      );
+      if (
+        live?.appendWindowEndUs !== candidate.appendWindowEndUs ||
+        live.video.appendWindow !== candidate.video.appendWindow ||
+        live.audio.appendWindow !== candidate.audio.appendWindow ||
+        live.video.bytes !== candidate.video.bytes ||
+        live.audio.bytes !== candidate.audio.bytes
+      ) {
+        throw new MergeError({
+          code: 'TIMELINE_MISMATCH',
+          message: '缓存追加窗口或选中的媒体已变化，未发布当前文件。',
+          retryable: true,
+          canDownloadSeparately: true,
+        });
+      }
+    };
+    try {
+      this.renderView();
+      if (!this.isCurrentDownloadOperation(operation)) return filenames;
+      if (requestedMerge && mergeFileName) {
+        const destinationHandle = mergeHandlePromise ? await mergeHandlePromise : undefined;
         if (!this.isCurrentDownloadOperation(operation)) return filenames;
-        const storedParts = (parts: readonly CapturedTrack[]): Promise<CapturedFragmentPart[]> =>
-          Promise.all(
-            parts.map(async (track) => ({
-              id: track.id,
-              mime: track.mime,
-              firstSequence: track.firstSequence,
-              blob: await this.storedBlob(operation.sessionId, track),
-            })),
-          );
-        const [videoParts, audioParts] = await Promise.all([
-          storedParts(mergeCandidate.videoParts),
-          storedParts(mergeCandidate.audioParts),
-        ]);
+        const mergeCandidate = pendingMerge ? await pendingMerge : requestedMerge;
         if (!this.isCurrentDownloadOperation(operation)) return filenames;
-        this.message = '正在按 MP4 解码时间轴或 WebM 安全规则规范化缓存片段…';
-        this.scheduleRender();
-        const normalized = await this.normalizeCapturedTracks(videoParts, audioParts);
-        if (!this.isCurrentDownloadOperation(operation)) return filenames;
-        // Both tracks were selected from the same bound MediaSource group above.
-        // Preserve that strong provenance through the local merge probe so normal
-        // encoder priming offsets (for example Bilibili's ~133 ms A/V lead) are
-        // accepted without weakening cross-page/cross-player pairing checks.
-        const capturedStreamIdentity = [
-          'mse-cache',
-          operation.sessionId ?? 'unknown-session',
-          this.sessionRouteKey ?? 'unknown-route',
-          mergeCandidate.video.groupId,
-        ].join(':');
-        const result = await this.remuxCapturedBlobs(
-          normalized.video.blob,
-          normalized.audio.blob,
-          handle,
-          {
-            preferredContainer: mergeCandidate.preferredContainer,
-            videoStreamIdentity: capturedStreamIdentity,
-            audioStreamIdentity: capturedStreamIdentity,
-            onProgress: (progress: RemuxProgress) => {
-              if (!this.isCurrentDownloadOperation(operation)) return;
-              this.message = progress.message;
-              this.scheduleRender();
+        if (this.storageFailure) throw this.storageFailure;
+        if (!mergeCandidate) {
+          throw new MergeError({
+            code: 'TIMELINE_MISMATCH',
+            message: '缓存追加窗口或选中的媒体已变化，未发布当前文件。',
+            retryable: true,
+            canDownloadSeparately: true,
+          });
+        }
+        // resetData clears the whole session. Never discard another group,
+        // a clipped window, or bytes appended while the save was pending.
+        const mayClear = () => {
+          if (
+            !clearRequested ||
+            !this.clearAfterDownload ||
+            !this.isCurrentDownloadOperation(operation) ||
+            this.storageGeneration !== storageAtClick ||
+            this.storageTail !== storageBarrierAtClick ||
+            this.storageFailure ||
+            this.pendingStorageBytes ||
+            this.pendingStorageOperations ||
+            mergeCandidate.appendWindowEndUs != null
+          )
+            return false;
+          const parts = [...mergeCandidate.videoParts, ...mergeCandidate.audioParts];
+          if (
+            parts.length !== this.tracks.size ||
+            new Set(parts.map((p) => p.id)).size !== parts.length
+          )
+            return false;
+          return parts.every((part) => {
+            const live = this.tracks.get(part.id);
+            return (
+              live &&
+              live.groupId === part.groupId &&
+              live.mime === part.mime &&
+              live.firstSequence === part.firstSequence &&
+              live.lastSequence === part.lastSequence &&
+              live.bytes === part.bytes &&
+              live.pendingBytes === 0 &&
+              part.pendingBytes === 0
+            );
+          });
+        };
+        const onProgress = (progress: Pick<RemuxProgress, 'message'>) => {
+          if (!this.isCurrentDownloadOperation(operation)) return;
+          this.message = progress.message;
+          this.scheduleRender();
+        };
+        let result: CapturedBlobRemuxResult;
+        if (operation.sessionId && this.chunkStore.createMergedTrackOutput) {
+          await storageBarrierAtClick;
+          if (!this.isCurrentDownloadOperation(operation)) return filenames;
+          if (this.storageFailure) throw this.storageFailure;
+          requireCurrentWindow(mergeCandidate);
+          const output = await this.chunkStore.createMergedTrackOutput(
+            operation.sessionId,
+            `merge-${operation.id}-${Date.now().toString(36)}`,
+            {
+              videoParts: metadata(mergeCandidate.videoParts),
+              audioParts: metadata(mergeCandidate.audioParts),
+              mediaGroupId: mergeCandidate.video.groupId,
+              preferredContainer: mergeCandidate.preferredContainer,
+              ...(mergeCandidate.appendWindowEndUs == null
+                ? {}
+                : { appendWindowEndUs: mergeCandidate.appendWindowEndUs }),
+              signal: operation.controller.signal,
+              onProgress,
             },
-          },
-        );
+          );
+          mergeOutput = output;
+          result = output.result;
+        } else {
+          requireCurrentWindow(mergeCandidate);
+          if (mergeCandidate.appendWindowEndUs != null) {
+            throw new MseCacheStorageError('后台无法核对缓存追加窗口，未生成合并文件。', {
+              code: 'STORAGE_FAILED',
+            });
+          }
+          let handle = destinationHandle;
+          // A user picker grants the final destination, but the remuxer must never
+          // stream unverified bytes into that file. Prefer an extension-origin
+          // OPFS staging output whenever the production store provides one, then
+          // publish the immutable verified blob in one final copy.
+          if (operation.sessionId && this.chunkStore.createMergeOutput) {
+            mergeOutput = await this.chunkStore.createMergeOutput(
+              operation.sessionId,
+              `merge-${operation.id}-${Date.now().toString(36)}`,
+              mergeFileName,
+              mergeCandidate.mimeType,
+            );
+            handle = mergeOutput.handle;
+          }
+          if (!handle) {
+            throw new MseCacheStorageError('缓存下载状态已失效，或后台缓存合并程序不可用。', {
+              code: 'STORAGE_FAILED',
+            });
+          }
+          if (!this.isCurrentDownloadOperation(operation)) return filenames;
+          const storedParts = (parts: readonly CapturedTrack[]): Promise<CapturedFragmentPart[]> =>
+            Promise.all(
+              parts.map(async (track) => {
+                const read = this.storedBlob(
+                  operation.sessionId,
+                  track,
+                  operation.controller.signal,
+                ).then((blob) => {
+                  sourceBlobs.add(blob);
+                  return blob;
+                });
+                sourceReads.push(read);
+                return {
+                  id: track.id,
+                  mime: track.mime,
+                  firstSequence: track.firstSequence,
+                  blob: await read,
+                };
+              }),
+            );
+          const [videoParts, audioParts] = await Promise.all([
+            storedParts(mergeCandidate.videoParts),
+            storedParts(mergeCandidate.audioParts),
+          ]);
+          if (!this.isCurrentDownloadOperation(operation)) return filenames;
+          this.message = '正在按 MP4 解码时间轴或 WebM 安全规则规范化缓存片段…';
+          this.scheduleRender();
+          const normalized = await this.normalizeCapturedTracks(videoParts, audioParts, {
+            signal: operation.controller.signal,
+          });
+          if (!this.isCurrentDownloadOperation(operation)) return filenames;
+          // Both tracks were selected from the same bound MediaSource group above.
+          // Preserve that strong provenance through the local merge probe so normal
+          // encoder priming offsets (for example Bilibili's ~133 ms A/V lead) are
+          // accepted without weakening cross-page/cross-player pairing checks.
+          const capturedStreamIdentity = [
+            'mse-cache',
+            operation.sessionId ?? 'unknown-session',
+            this.sessionRouteKey ?? 'unknown-route',
+            mergeCandidate.video.groupId,
+          ].join(':');
+          if (!this.remuxCapturedBlobs) {
+            // The production extension-host path never needs this local backend.
+            // Keep admitted reads/staging owned until module loading settles;
+            // cancellation cannot physically cancel a dynamic import.
+            const backend = await import('../merge/captured-local-backend');
+            if (!this.isCurrentDownloadOperation(operation)) return filenames;
+            checkMergeAborted(operation.controller.signal);
+            this.remuxCapturedBlobs = backend.remuxCapturedBlobsToFile;
+          }
+          if (!mergeOutput) requireCurrentWindow(mergeCandidate);
+          result = await this.remuxCapturedBlobs(
+            normalized.video.blob,
+            normalized.audio.blob,
+            handle,
+            {
+              signal: operation.controller.signal,
+              preferredContainer: mergeCandidate.preferredContainer,
+              outputDisposition: mergeOutput ? 'temporary' : 'final',
+              videoStreamIdentity: capturedStreamIdentity,
+              audioStreamIdentity: capturedStreamIdentity,
+              onProgress,
+            },
+          );
+        }
         const filename = destinationHandle?.name || mergeFileName;
+        let saved = !!destinationHandle;
         if (mergeOutput && destinationHandle) {
           if (!this.isCurrentDownloadOperation(operation)) return filenames;
           const stagedFile = await mergeOutput.handle.getFile();
+          if (!this.isCurrentDownloadOperation(operation)) return filenames;
           if (stagedFile.size !== result.sizeBytes) {
             throw new MergeError({
               code: 'OUTPUT_SIZE_MISMATCH',
@@ -1520,16 +2013,31 @@ export class MseCacheCaptureRuntime {
               canDownloadSeparately: true,
             });
           }
+          requireCurrentWindow(mergeCandidate);
           await copyVerifiedBlobToHandle(
             stagedFile.slice(0, stagedFile.size, result.mimeType),
             destinationHandle,
+            operation.controller.signal,
           );
         } else if (mergeOutput) {
           if (!this.isCurrentDownloadOperation(operation)) return filenames;
-          await mergeOutput.download(
+          requireCurrentWindow(mergeCandidate);
+          const confirmation = mayClear();
+          const receipt = await mergeOutput.download(
             `${buildDownloadDirectory(pageUrl, 'video')}/${mergeFileName}`,
-            { pageUrl, saveAs: this.downloadSaveAs },
+            {
+              pageUrl,
+              saveAs: promptForMergeSave,
+              ...(confirmation && { confirmCompletion: true as const }),
+            },
           );
+          saved =
+            confirmation &&
+            ('customSaved' in receipt
+              ? receipt.customSaved === true && !('downloadId' in receipt)
+              : Number.isSafeInteger(receipt.downloadId) &&
+                receipt.downloadId >= 0 &&
+                receipt.completedBytes === result.sizeBytes);
         }
         filenames.push(filename);
         if (!this.isCurrentDownloadOperation(operation)) return filenames;
@@ -1539,7 +2047,17 @@ export class MseCacheCaptureRuntime {
           mergeOutput && !destinationHandle
             ? `音视频已无损合并并验证，已提交到 ${displayDownloadDirectory(pageUrl, 'video')}/${mergeFileName}（${formatMseCacheBytes(result.sizeBytes)}）；捕获仍可继续。`
             : `音视频已无损合并并验证：${filename}（${formatMseCacheBytes(result.sizeBytes)}）；捕获仍可继续。`;
-        this.clearAfterSuccessfulDownload();
+        if (this.clearAfterDownload) {
+          if (
+            saved &&
+            result.status === 'completed' &&
+            Number.isSafeInteger(result.sizeBytes) &&
+            result.sizeBytes > 0 &&
+            mayClear()
+          )
+            this.clearAfterSuccessfulDownload();
+          else this.message = '未确认全部缓存已保存，缓存已保留。请检查下载结果后再手动清理。';
+        }
         this.renderView();
         return filenames;
       }
@@ -1567,6 +2085,36 @@ export class MseCacheCaptureRuntime {
       if (mediaTracks.length === 0) {
         throw new MseCacheStorageError('缓存中没有可转换为标准 MP4 或 MP3 的媒体轨。');
       }
+      // Freeze both tracks before the first export. The video download can
+      // outlive the selected source, so recheck the proof before sending audio
+      // and again before publishing it. Never retry a stale proof untrimmed.
+      if (
+        (separateWindowAtClick && separateWindowAtClick.video.groupId !== selectedGroupId) ||
+        (pendingEnd && pendingGroupId !== selectedGroupId)
+      ) {
+        throw new MseCacheStorageError('选中的媒体已变化，未生成分轨文件。', {
+          code: 'DOWNLOAD_FAILED',
+        });
+      }
+      const separateWindow =
+        separateWindowAtClick ??
+        this.windowMergeCandidate(mediaTracks, new Set(settledSnapshot.completeGroupIds), origin);
+      const requireAudioEnd = (): void => {
+        if (!pendingEnd || !pendingGroupId) return;
+        const group = this.groupStates.get(pendingGroupId);
+        if (
+          group?.appendWindowEndSequences !== pendingEnd ||
+          group.appendWindowDisqualified ||
+          this.boundGroupId !== pendingGroupId
+        ) {
+          throw new MergeError({
+            code: 'TIMELINE_MISMATCH',
+            message: '缓存追加窗口或选中的媒体已变化，未发布当前文件。',
+            retryable: true,
+            canDownloadSeparately: true,
+          });
+        }
+      };
       const failures: string[] = [];
       const submittedKinds = new Set<'video' | 'audio'>();
       for (const kind of ['video', 'audio'] as const) {
@@ -1579,7 +2127,7 @@ export class MseCacheCaptureRuntime {
         if (parts.length === 0) continue;
         if (!this.isCurrentDownloadOperation(operation)) return filenames;
         const extension = kind === 'video' ? '.mp4' : '.mp3';
-        const filename = `${baseName}${extension}`;
+        const filename = mediaOutputFilename(baseName, extension, APP_NAME_EN);
         let output: MseCacheStandardTrackOutput | undefined;
         try {
           this.message =
@@ -1587,18 +2135,28 @@ export class MseCacheCaptureRuntime {
               ? `正在规范化 ${parts.length} 段缓存视频轨并无损转封装为 MP4…`
               : `正在规范化 ${parts.length} 段缓存音频轨并转码为 MP3…`;
           this.scheduleRender();
-          output = await this.createStandardTrackOutput(
+          const outputId = `standard-${operation.id}-${kind}-${Date.now().toString(36)}`;
+          const args = [
             operation.sessionId,
-            parts.map((track) => ({
-              trackId: track.id,
-              mime: track.mime,
-              maxBytes: track.bytes,
-              firstSequence: track.firstSequence,
-            })),
-            `standard-${operation.id}-${kind}-${Date.now().toString(36)}`,
+            metadata(parts),
+            outputId,
             kind,
-          );
+            operation.controller.signal,
+          ] as const;
+          if (kind === 'audio') requireAudioEnd();
+          if (kind === 'audio' && separateWindow?.appendWindowEndUs != null) {
+            requireCurrentWindow(separateWindow);
+            output = await this.createStandardTrackOutput(...args, {
+              appendWindowEndUs: separateWindow.appendWindowEndUs,
+              videoParts: metadata(separateWindow.videoParts),
+            });
+            if (this.isCurrentDownloadOperation(operation)) requireCurrentWindow(separateWindow);
+          } else {
+            output = await this.createStandardTrackOutput(...args);
+          }
+          if (kind === 'audio' && this.isCurrentDownloadOperation(operation)) requireAudioEnd();
           standardOutputs.push(output);
+          if (!this.isCurrentDownloadOperation(operation)) return filenames;
           if (
             output.result.kind !== kind ||
             output.result.extension !== extension ||
@@ -1610,17 +2168,19 @@ export class MseCacheCaptureRuntime {
           }
           await output.download(`${buildDownloadDirectory(pageUrl, kind)}/${filename}`, {
             pageUrl,
-            saveAs: this.downloadSaveAs,
+            saveAs: promptForMergeSave,
           });
           filenames.push(filename);
           submittedKinds.add(kind);
         } catch (error) {
           await output?.remove().catch(() => undefined);
+          if (!this.isCurrentDownloadOperation(operation)) return filenames;
           failures.push(
             `${kind === 'video' ? '视频 MP4' : '音频 MP3'}：${error instanceof Error ? error.message : String(error)}`,
           );
         }
       }
+      if (!this.isCurrentDownloadOperation(operation)) return filenames;
       if (filenames.length === 0) {
         throw new MseCacheStorageError(`缓存轨道均未能生成标准文件：${failures.join('；')}`, {
           code: 'DOWNLOAD_FAILED',
@@ -1662,17 +2222,32 @@ export class MseCacheCaptureRuntime {
       this.renderView();
       throw error;
     } finally {
-      await mergeOutput?.remove().catch(() => undefined);
-      await Promise.all(standardOutputs.map((output) => output.remove().catch(() => undefined)));
-      if (this.isCurrentDownloadOperation(operation)) {
-        this.activeDownloadOperation = undefined;
-        this.downloading = false;
-        this.renderView();
+      try {
+        // Promise.all may fail before a sibling read settles; wait for every
+        // admitted read so its late lease cannot escape this operation.
+        await Promise.allSettled(sourceReads);
+        await Promise.all(
+          [...sourceBlobs].map((blob) =>
+            (this.chunkStore.releaseBlob?.(blob) ?? Promise.resolve()).catch(() => undefined),
+          ),
+        );
+        sourceBlobs.clear();
+        await mergeOutput?.remove().catch(() => undefined);
+        await Promise.all(standardOutputs.map((output) => output.remove().catch(() => undefined)));
+        if (this.isCurrentDownloadOperation(operation)) {
+          this.activeDownloadOperation = undefined;
+          this.downloading = false;
+          this.renderView();
+        }
+      } finally {
+        this.pendingDownloadSettlements.delete(settlement);
+        finishDownload();
       }
     }
   }
 
   handleMainMessage(value: unknown): boolean {
+    if (this.destroyed) return false;
     if (!value || typeof value !== 'object') return false;
     const message = value as Record<string, unknown>;
     if (
@@ -1704,6 +2279,22 @@ export class MseCacheCaptureRuntime {
     if (message.sessionId !== this.sessionId || !this.messageMatchesActiveRoute(message)) {
       return false;
     }
+    if (message.type === 'paused-end-overflow') {
+      if (
+        !this.sessionId ||
+        this.admissionStopped ||
+        typeof message.routeKey !== 'string' ||
+        message.routeKey !== this.sessionRouteKey ||
+        this.validHookGeneration(message.hookGeneration) == null
+      ) return false;
+      this.stopGroupAdmission(
+        `暂停期间超过 ${MSE_CACHE_MAX_GROUPS} 个媒体源结束，已停止缓存，请重新捕获。`,
+      );
+      return true;
+    }
+    if (this.admissionStopped &&
+        (message.type === 'started' || message.type === 'resumed' || message.type === 'binding' ||
+          message.type === 'source-ended' || message.type === 'archived-source-ended')) return false;
     if (message.type === 'started' || message.type === 'resumed') {
       this.acknowledgeMainHook(message);
       return true;
@@ -1713,6 +2304,55 @@ export class MseCacheCaptureRuntime {
       return true;
     }
     if (message.type === 'cleared') return true;
+    if (message.type === 'live-source-invalidated') {
+      const groupId = this.validTrackId(message.groupId);
+      const group = groupId && this.groupStates.get(groupId);
+      if (
+        !group ||
+        groupId !== this.boundGroupId ||
+        group.liveEndEvent == null ||
+        message.eventSequence !== group.liveEndEvent ||
+        message.routeKey !== this.sessionRouteKey ||
+        message.hookGeneration !== this.hookGeneration
+      )
+        return false;
+      // Keep the old sequence only to correlate a subsequent hard revocation.
+      // A live append can re-establish the window with a new chunk and end.
+      if (
+        message.reopening === true &&
+        message.protocolVersion === MSE_CACHE_PROTOCOL_VERSION &&
+        message.hookBuildId === MSE_CACHE_HOOK_BUILD_ID &&
+        message.hookHealth === 'ready' &&
+        this.status === 'capturing'
+      ) {
+        if (group.reopeningAfter != null) return false;
+        group.reopeningAfter = Math.max(0, ...(group.appendWindowEndSequences?.values() ?? []));
+      } else {
+        group.liveEndRevoked = true;
+        group.appendWindowDisqualified = true;
+        delete group.liveEndEvent;
+        delete group.reopeningAfter;
+      }
+      group.sourceEnded = false;
+      delete group.appendWindowEndSequences;
+      this.scheduleRender();
+      return true;
+    }
+    if (message.type === 'archived-source-invalidated') {
+      const groupId = this.validTrackId(message.groupId);
+      const group = groupId && this.groupStates.get(groupId);
+      if (
+        !group ||
+        group.archivedEndEvent == null ||
+        group.archivedEndEvent !== message.eventSequence ||
+        message.routeKey !== this.sessionRouteKey ||
+        message.hookGeneration !== this.hookGeneration
+      )
+        return false;
+      this.withdrawArchivedEnd(group);
+      this.scheduleRender();
+      return true;
+    }
     if (
       (message.type === 'track' ||
         message.type === 'chunk' ||
@@ -1726,7 +2366,8 @@ export class MseCacheCaptureRuntime {
     if (message.type === 'track') {
       const trackId = this.validTrackId(message.trackId);
       const groupId = this.validTrackId(message.groupId);
-      if (!trackId || !groupId) return false;
+      if (!trackId || !groupId || !this.admitGroup(groupId, trackId)) return false;
+      this.withdrawArchivedEnd(this.groupStates.get(groupId));
       const track = this.ensureTrack(trackId, groupId, this.validMime(message.mime));
       if (!track) return true;
       this.noteUnsafeTimeline(groupId, track, message);
@@ -1736,7 +2377,8 @@ export class MseCacheCaptureRuntime {
     if (message.type === 'timeline-event') {
       const trackId = this.validTrackId(message.trackId);
       const groupId = this.validTrackId(message.groupId);
-      if (!trackId || !groupId) return false;
+      if (!trackId || !groupId || !this.admitGroup(groupId, trackId)) return false;
+      this.withdrawArchivedEnd(this.groupStates.get(groupId));
       const track = this.ensureTrack(trackId, groupId, this.validMime(message.mime));
       if (!track) return true;
       this.noteUnsafeTimeline(groupId, track, message);
@@ -1760,6 +2402,7 @@ export class MseCacheCaptureRuntime {
       ) {
         return false;
       }
+      if (!this.admitGroup(groupId, trackId)) return false;
       let mime = this.validMime(message.mime);
       if (mime === 'application/octet-stream') {
         mime =
@@ -1786,6 +2429,7 @@ export class MseCacheCaptureRuntime {
         this.capacityBytes != null &&
         this.capturedBytes + this.pendingStorageBytes + bytes.byteLength > this.capacityBytes
       ) {
+        this.admissionStopped = true;
         this.status = 'error';
         this.error = `缓存已达到 ${formatMseCacheBytes(this.capacityBytes)} 上限，请先下载或清空。`;
         this.message = this.error;
@@ -1794,9 +2438,13 @@ export class MseCacheCaptureRuntime {
         this.renderView();
         return true;
       }
-      if (this.pendingStorageBytes + bytes.byteLength > MSE_CACHE_MAX_PENDING_BYTES) {
+      const fullQueue = this.writeBudget.appends >= MSE_CACHE_MAX_PENDING_APPENDS;
+      if (fullQueue || this.writeBudget.bytes + bytes.byteLength > MSE_CACHE_MAX_PENDING_BYTES) {
+        this.admissionStopped = true;
         this.status = 'error';
-        this.error = `缓存写入速度低于播放速度，等待写入的数据已达到 ${formatMseCacheBytes(MSE_CACHE_MAX_PENDING_BYTES)} 上限。`;
+        this.error = fullQueue
+          ? `缓存等待写入的分片已达到 ${MSE_CACHE_MAX_PENDING_APPENDS} 个上限。`
+          : `缓存写入速度低于播放速度，等待写入的数据已达到 ${formatMseCacheBytes(MSE_CACHE_MAX_PENDING_BYTES)} 上限。`;
         this.message = `${this.error} 如需完整视频，请稍后重新开始缓存并从头播放。`;
         this.postControl('stop');
         this.clearCaptureTimer();
@@ -1807,8 +2455,38 @@ export class MseCacheCaptureRuntime {
       }
       const sessionId = this.sessionId;
       if (!sessionId) return false;
+      const appendWindow =
+        groupId === this.boundGroupId &&
+        !this.waitingForTarget &&
+        (track.bytes === 0 || track.appendWindow)
+          ? readCapturedAppendWindow(message, this.sessionRouteKey, this.hookGeneration)
+          : undefined;
+      this.withdrawArchivedEnd(this.groupStates.get(groupId));
+      if (
+        appendWindow &&
+        message.bootstrap === true &&
+        message.beginningArchive === true &&
+        message.protocolVersion === MSE_CACHE_PROTOCOL_VERSION &&
+        message.hookBuildId === MSE_CACHE_HOOK_BUILD_ID &&
+        message.hookHealth === 'ready' &&
+        Number.isSafeInteger(sequence)
+      ) {
+        if (track.lastSequence === -1 && appendWindow.ordinal === 1) {
+          track.replay = {
+            first: Number(sequence),
+            bytes: bytes.byteLength,
+            endUs: appendWindow.endUs,
+          };
+        } else if (
+          track.replay &&
+          track.lastSequence + 1 === sequence &&
+          track.replay.first + appendWindow.ordinal - 1 === sequence &&
+          track.replay.endUs === appendWindow.endUs
+        ) {
+          track.replay.bytes += bytes.byteLength;
+        } else delete track.replay;
+      } else delete track.replay;
       track.lastSequence = Number(sequence);
-      this.pendingStorageBytes += bytes.byteLength;
       this.enqueueStoredChunk(sessionId, track, bytes, {
         sequence: Number(sequence),
         initPresent:
@@ -1818,9 +2496,11 @@ export class MseCacheCaptureRuntime {
             mime,
           ),
         bufferedRanges: message.bufferedRanges,
+        coverageOverflowEnd: message.coverageOverflowEnd,
         bufferedStart: message.bufferedStart,
         bufferedEnd: message.bufferedEnd,
         duration: message.duration,
+        ...(appendWindow ? { appendWindow } : {}),
       });
       // This is an inactivity watchdog rather than a fixed maximum capture length.
       // Long videos can therefore continue for hours while data is still arriving.
@@ -1829,11 +2509,61 @@ export class MseCacheCaptureRuntime {
       this.scheduleRender();
       return true;
     }
-    if (message.type === 'source-ended') {
+    if (message.type === 'source-ended' || message.type === 'archived-source-ended') {
+      const archived = message.type === 'archived-source-ended';
       const groupId = this.validTrackId(message.groupId);
+      if (archived && (!groupId || !this.groupStates.has(groupId))) return false;
       if (groupId) {
+        if (!this.admitGroup(groupId)) return false;
         const state = this.ensureGroupState(groupId);
+        const timelineEvent = message.timelineEvent as Record<string, unknown> | undefined;
+        const cleanBoundWindowEnd =
+          groupId === this.boundGroupId &&
+          this.sessionRouteKey != null &&
+          this.hookGeneration != null &&
+          message.routeKey === this.sessionRouteKey &&
+          message.hookGeneration === this.hookGeneration &&
+          timelineEvent?.kind === 'end-of-stream' &&
+          Number.isSafeInteger(timelineEvent.eventSequence) &&
+          Number(timelineEvent.eventSequence) > 0 &&
+          timelineEvent.outcome === 'completed' &&
+          timelineEvent.changeTypeGeneration === 0 &&
+          timelineEvent.endOfStreamError == null &&
+          timelineEvent.unsafeTimelineReason == null;
+        const previousSequence = state.reopeningAfter;
+        if (previousSequence != null) {
+          if (
+            archived || !cleanBoundWindowEnd || state.liveEndEvent == null ||
+            Number(timelineEvent?.eventSequence) <= state.liveEndEvent ||
+            ![...this.tracks.values()].some(
+              (track) => track.groupId === groupId && track.lastSequence > previousSequence,
+            )
+          ) return false;
+          delete state.reopeningAfter;
+        }
+        if (archived) {
+          if (
+            !cleanBoundWindowEnd ||
+            state.sourceEnded ||
+            !this.matchesArchivedEnd(groupId, message)
+          )
+            return false;
+          state.archivedEndEvent = Number(timelineEvent?.eventSequence);
+        } else delete state.archivedEndEvent;
         state.sourceEnded = true;
+        state.emptySourceBuffer = message.emptySourceBuffer === true;
+        if (!archived && cleanBoundWindowEnd && !state.liveEndRevoked)
+          state.liveEndEvent = Number(timelineEvent?.eventSequence);
+        else delete state.liveEndEvent;
+        if (cleanBoundWindowEnd) {
+          state.appendWindowEndSequences = new Map(
+            [...this.tracks.values()]
+              .filter((track) => track.groupId === groupId)
+              .map((track) => [track.id, track.lastSequence]),
+          );
+        } else {
+          delete state.appendWindowEndSequences;
+        }
         this.noteUnsafeTimeline(groupId, undefined, message);
       }
       const completed = groupId
@@ -1846,29 +2576,47 @@ export class MseCacheCaptureRuntime {
             : `一个 MSE 媒体源${groupId ? `（${groupId}）` : ''}已结束；尚未确认从 0 秒完整捕获，其他播放器或轨道仍可能继续。`
           : '一个 MSE 媒体源已结束，仍在等待实际追加的数据。';
       this.renderView();
-      if (groupId) this.maybeAutoDownloadCompletedGroup(groupId);
+      if (groupId && !archived) this.maybeAutoDownloadCompletedGroup(groupId);
       return true;
     }
     return false;
   }
 
   destroy(): void {
-    this.postControl('stop');
-    this.invalidateDownloadOperations();
-    this.clearCaptureTimer();
-    this.clearStartAckTimer();
-    this.clearTargetBindTimer();
-    this.clearRenderTimer();
-    this.resetData();
-    this.view.removeEventListener('message', this.handleWindowMessage);
-    this.doc.removeEventListener('encrypted', this.handleEncrypted, true);
+    if (this.destroyed) return;
+    this.destroyed = true;
+    let cleanupFailureReported = false;
+    const cleanIndependently = (cleanup: () => void): void => {
+      try {
+        cleanup();
+      } catch {
+        if (cleanupFailureReported) return;
+        cleanupFailureReported = true;
+        try {
+          console.warn('FoxFetch cache capture cleanup failed.');
+        } catch {
+          // Diagnostics cannot strand sibling resources or mask a startup error.
+        }
+      }
+    };
+    cleanIndependently(() => this.postControl('stop'));
+    cleanIndependently(() => this.invalidateDownloadOperations());
+    cleanIndependently(() => this.clearCaptureTimer());
+    cleanIndependently(() => this.clearStartAckTimer());
+    cleanIndependently(() => this.clearTargetBindTimer());
+    cleanIndependently(() => this.clearRenderTimer());
+    cleanIndependently(() => this.resetData());
+    cleanIndependently(() => this.view.removeEventListener('message', this.handleWindowMessage));
+    cleanIndependently(() => this.doc.removeEventListener('encrypted', this.handleEncrypted, true));
     this.listeners.clear();
     this.uiRequestHandler = undefined;
     if (this.ownsChunkStore) {
       // resetData queued the physical session removal behind every in-flight
       // append. Do not dispose the extension host until that cleanup reaches
       // the worker, otherwise a navigation can strand the last cache session.
-      void this.storageTail.then(() => this.chunkStore.dispose?.()).catch(() => undefined);
+      void Promise.allSettled([this.storageTail, ...this.pendingDownloadSettlements])
+        .then(() => this.chunkStore.dispose?.())
+        .catch(() => undefined);
     }
     if (runtimesByDocument.get(this.doc) === this) runtimesByDocument.delete(this.doc);
   }
@@ -1980,6 +2728,11 @@ export class MseCacheCaptureRuntime {
     const hasBindingUpdate = 'boundGroupId' in message || 'waiting' in message;
     if (!hasBindingUpdate) return;
     const boundGroupId = this.validTrackId(message.boundGroupId);
+    if (this.activeDownloadOperation && this.boundGroupId !== boundGroupId) {
+      this.invalidateDownloadOperations();
+    }
+    if (this.boundGroupId && this.boundGroupId !== boundGroupId)
+      this.withdrawArchivedEnd(this.groupStates.get(this.boundGroupId));
     this.boundGroupId = boundGroupId;
     this.waitingForTarget = message.waiting === true && boundGroupId == null;
     if (boundGroupId) {
@@ -2004,9 +2757,37 @@ export class MseCacheCaptureRuntime {
   }
 
   private invalidateDownloadOperations(): void {
+    const previous = this.activeDownloadOperation;
     this.operationGeneration += 1;
+    this.clearContextReloadTimer();
+    this.contextReloadTriggered = false;
     this.activeDownloadOperation = undefined;
     this.downloading = false;
+    previous?.controller.abort(new DOMException('缓存下载操作已失效。', 'AbortError'));
+  }
+
+  private beginControlOperation(): CaptureControlOperation {
+    this.clearContextReloadTimer();
+    return {
+      sequence: ++this.controlOperationSequence,
+      generation: this.operationGeneration,
+      pageUrl: this.doc.URL,
+    };
+  }
+
+  private isCurrentControlOperation(operation: CaptureControlOperation): boolean {
+    return (
+      !this.destroyed &&
+      operation.sequence === this.controlOperationSequence &&
+      operation.generation === this.operationGeneration &&
+      operation.pageUrl === this.doc.URL
+    );
+  }
+
+  private clearContextReloadTimer(): void {
+    if (this.contextReloadTimer == null) return;
+    this.view.clearTimeout(this.contextReloadTimer);
+    this.contextReloadTimer = undefined;
   }
 
   private isCurrentDownloadOperation(operation: CaptureDownloadOperation): boolean {
@@ -2018,11 +2799,36 @@ export class MseCacheCaptureRuntime {
   }
 
   private renderView(): void {
+    if (this.destroyed) return;
     const snapshot = this.getSnapshot();
-    for (const listener of [...this.listeners]) listener(snapshot);
+    for (const listener of [...this.listeners]) {
+      if (this.destroyed) return;
+      if (this.listeners.has(listener)) this.deliverSnapshot(listener, snapshot);
+    }
   }
 
-  private requestUi(mode: MseCacheUiRequest): void {
+  private deliverSnapshot(
+    listener: MseCacheSnapshotListener,
+    snapshot: MseCacheCaptureSnapshot,
+  ): void {
+    try {
+      listener(snapshot);
+    } catch {
+      // Observers do not own capture/storage admission. A failed view must not
+      // abort a command or prevent a peer view from receiving this snapshot.
+      // Retain its subscription for recovery, and never log callback contents.
+      if (this.snapshotFailureReported) return;
+      this.snapshotFailureReported = true;
+      try {
+        console.warn('FoxFetch cache snapshot observer failed.');
+      } catch {
+        // A diagnostic sink must not restore the observer's failure path.
+      }
+    }
+  }
+
+  private requestUi(mode: MseCacheUiRequest, operation?: CaptureControlOperation): void {
+    if (this.destroyed || (operation && !this.isCurrentControlOperation(operation))) return;
     this.uiRequestHandler?.(mode);
   }
 
@@ -2046,6 +2852,7 @@ export class MseCacheCaptureRuntime {
       return existing;
     }
     if (this.tracks.size >= MSE_CACHE_MAX_TRACKS) {
+      this.admissionStopped = true;
       this.status = 'error';
       this.error = `检测到超过 ${MSE_CACHE_MAX_TRACKS} 条 MSE 轨道，已停止以避免混入其他播放器或广告。`;
       this.message = this.error;
@@ -2070,15 +2877,190 @@ export class MseCacheCaptureRuntime {
     return track;
   }
 
+  private admitGroup(groupId: string, trackId?: string): boolean {
+    if (this.admissionStopped) return false;
+    const track = trackId ? this.tracks.get(trackId) : undefined;
+    const changedSource = track && track.groupId !== groupId;
+    if (!changedSource &&
+        (this.groupStates.size < MSE_CACHE_MAX_GROUPS || this.groupStates.has(groupId))) {
+      return true;
+    }
+    // Dropping just the offending record could lose timeline safety information.
+    this.stopGroupAdmission(
+      changedSource
+        ? '同一 MSE 轨道的媒体源发生变化，已停止缓存以避免混入其他来源。'
+        : `检测到超过 ${MSE_CACHE_MAX_GROUPS} 个 MSE 媒体源，已停止缓存。`,
+    );
+    return false;
+  }
+
+  private stopGroupAdmission(reason: string): void {
+    this.admissionStopped = true;
+    this.status = 'error';
+    this.error = reason;
+    this.message = this.error;
+    this.postControl('stop');
+    this.clearStartAckTimer();
+    this.clearTargetBindTimer();
+    this.clearCaptureTimer();
+    this.renderView();
+  }
+
   private ensureGroupState(groupId: string): CapturedGroupState {
     const existing = this.groupStates.get(groupId);
     if (existing) return existing;
     const state: CapturedGroupState = {
       sourceEnded: false,
       unsafeTimelineReasons: new Set(),
+      appendWindowDisqualified: false,
     };
     this.groupStates.set(groupId, state);
     return state;
+  }
+
+  private withdrawArchivedEnd(group: CapturedGroupState | undefined): void {
+    if (group?.archivedEndEvent == null) return;
+    // The source may have appended while paused. Neither a duplicated marker
+    // nor a later live end can prove the old bytes. Clear starts a new group.
+    group.archivedEndRevoked = true;
+    group.appendWindowDisqualified = true;
+    group.sourceEnded = false;
+    delete group.appendWindowEndSequences;
+    delete group.archivedEndEvent;
+  }
+
+  /** Only an uninterrupted replay of the two selected tracks can use a
+   * pre-session end. This does not replace the committed OPFS window checks. */
+  private matchesArchivedEnd(groupId: string, message: Record<string, unknown>): boolean {
+    const ends = message.archivedTracks;
+    if (
+      !this.hookAcknowledged ||
+      !this.sessionId ||
+      this.status !== 'capturing' ||
+      !this.sessionRouteKey?.startsWith('bilibili:') ||
+      this.waitingForTarget ||
+      !this.targetSourceUrl ||
+      message.protocolVersion !== MSE_CACHE_PROTOCOL_VERSION ||
+      message.hookBuildId !== MSE_CACHE_HOOK_BUILD_ID ||
+      message.hookHealth !== 'ready' ||
+      !hasOnlyAppendWindowReason(message) ||
+      this.groupStates.get(groupId)?.appendWindowDisqualified ||
+      !Array.isArray(ends) ||
+      ends.length !== 2 ||
+      [...this.tracks.values()].filter((track) => track.groupId === groupId).length !== 2
+    )
+      return false;
+    let hevc = 0,
+      audio = 0,
+      previous = 0,
+      endUs = 0;
+    for (const row of ends) {
+      const id = this.validTrackId(row?.trackId);
+      const track = id && this.tracks.get(id);
+      if (
+        !track ||
+        track.groupId !== groupId ||
+        !track.replay ||
+        track.replay.first !== row.first ||
+        track.lastSequence !== row.last ||
+        row.first < 1 ||
+        row.last <= row.first ||
+        (previous && row.first !== previous + 1) ||
+        track.replay.bytes !== row.bytes ||
+        (endUs && track.replay.endUs !== endUs) ||
+        track.unsafeTimelineReasons.size !== 1 ||
+        !track.unsafeTimelineReasons.has('append-window')
+      )
+        return false;
+      previous = track.lastSequence;
+      endUs = track.replay.endUs;
+      if (/^video\/mp4\s*;\s*codecs="(?:hev1|hvc1)\.[0-9A-Za-z.]+"$/u.test(track.mime)) hevc++;
+      if (/^audio\/mp4\s*;\s*codecs="mp4a\.40\.2"$/u.test(track.mime)) audio++;
+    }
+    return hevc === 1 && audio === 1;
+  }
+
+  // The cache worker still proves the actual packet timeline before staging.
+  private windowMergeCandidate(
+    tracks: readonly CapturedTrack[],
+    completeGroups: ReadonlySet<string>,
+    origin: 'manual' | 'automatic' = 'manual',
+  ): CapturedMergeCandidate | undefined {
+    const bound = this.boundGroupId;
+    const groupState = bound ? this.groupStates.get(bound) : undefined;
+    if (
+      !bound ||
+      this.waitingForTarget ||
+      groupState?.appendWindowDisqualified !== false ||
+      groupState.emptySourceBuffer ||
+      this.status === 'blocked_drm' ||
+      this.status === 'error' ||
+      this.status === 'reload_required' ||
+      this.storageFailure ||
+      this.pendingStorageBytes !== 0 ||
+      !this.sessionId ||
+      this.chunkStore.kind !== 'opfs' ||
+      !this.chunkStore.createMergedTrackOutput
+    )
+      return;
+    const group = tracks.filter((track) => track.groupId === bound);
+    if (
+      group.length !== 2 ||
+      [...this.tracks.values()].filter((track) => track.groupId === bound).length !== 2
+    )
+      return;
+    const av1 = group.find((track) =>
+      /^video\/mp4\s*;\s*codecs="av01\.[0-9A-Za-z.]+"$/u.test(track.mime),
+    );
+    const hevc =
+      origin === 'manual' &&
+      this.startedAtBeginning &&
+      this.targetSourceUrl &&
+      groupState.appendWindowEndSequences
+        ? group.find((track) =>
+            /^video\/mp4\s*;\s*codecs="(?:hev1|hvc1)\.[0-9A-Za-z.]+"$/u.test(track.mime),
+          )
+        : undefined;
+    const video = av1 ?? hevc;
+    // A clean end on this MediaSource and both independent track windows
+    // establish the HEVC endpoint even when the initial page duration is rounded.
+    const endUs = av1
+      ? completeGroups.has(bound)
+        ? exactMediaMicroseconds(this.mediaIdentity?.duration)
+        : undefined
+      : hevc?.appendWindow?.endUs;
+    const audio = group.find((track) =>
+      /^audio\/mp4\s*;\s*codecs="mp4a\.40\.2"$/u.test(track.mime),
+    );
+    if (
+      !video ||
+      !audio ||
+      endUs == null ||
+      video.bytes + audio.bytes > CAPTURED_WINDOW_MAX_INPUT_BYTES
+    )
+      return;
+    const coversWindow = (track: CapturedTrack): boolean => {
+      const window = track.appendWindow;
+      const range = track.bufferedRanges[0];
+      return (
+        track.bytes > 0 &&
+        track.initPresent &&
+        track.pendingBytes === 0 &&
+        !track.coverageOverflowUnknown &&
+        (track.coverageOverflowEnd == null || (range != null && range.end >= track.coverageOverflowEnd)) &&
+        (!hevc || groupState.appendWindowEndSequences?.get(track.id) === track.lastSequence) &&
+        track.unsafeTimelineReasons.size === 1 &&
+        track.unsafeTimelineReasons.has('append-window') &&
+        window?.endUs === endUs &&
+        window.routeKey === this.sessionRouteKey &&
+        window.hookGeneration === this.hookGeneration &&
+        track.bufferedRanges.length === 1 &&
+        range?.start === 0 &&
+        exactMediaMicroseconds(range.end) === endUs
+      );
+    };
+    if (!coversWindow(video) || !coversWindow(audio)) return;
+    return { ...capturedMergeCandidate(video, audio), appendWindowEndUs: endUs };
   }
 
   private noteUnsafeTimeline(
@@ -2086,6 +3068,15 @@ export class MseCacheCaptureRuntime {
     track: CapturedTrack | undefined,
     message: Record<string, unknown>,
   ): void {
+    const reason = message.unsafeTimelineReason;
+    const reasonsList = message.unsafeTimelineReasons;
+    if (
+      message.type === 'timeline-event' ||
+      (reason !== undefined && reason !== 'append-window') ||
+      (reasonsList !== undefined &&
+        (!Array.isArray(reasonsList) || reasonsList.some((value) => value !== 'append-window')))
+    )
+      this.ensureGroupState(groupId).appendWindowDisqualified = true;
     const reasons = unsafeTimelineReasonsFrom(message);
     if (reasons.length === 0) return;
     const group = this.ensureGroupState(groupId);
@@ -2107,12 +3098,30 @@ export class MseCacheCaptureRuntime {
     bufferedStartValue: unknown,
     bufferedEndValue: unknown,
     durationValue: unknown,
+    overflowEndValue: unknown,
   ): void {
     const bufferedStart = this.validMediaTime(bufferedStartValue);
     const bufferedEnd = this.validMediaTime(bufferedEndValue);
     const duration = this.validMediaTime(durationValue);
+    const rangeLimit = 64;
+    // A legacy TimeRanges list is ordered. Inspect only its last tuple when
+    // over budget. Its end may raise the required bound but never adds coverage.
+    let overflowEnd = this.validMediaTime(overflowEndValue);
+    if (Array.isArray(bufferedRangesValue) && bufferedRangesValue.length > rangeLimit) {
+      const last = bufferedRangesValue[bufferedRangesValue.length - 1];
+      const pair = Array.isArray(last) && last.length === 2 ? last : undefined;
+      const start = this.validMediaTime(pair?.[0]);
+      const end = this.validMediaTime(pair?.[1]);
+      const tail = start != null && end != null && end > start ? end : undefined;
+      overflowEnd = Math.max(bufferedEnd ?? 0, overflowEnd ?? 0, tail ?? 0);
+      // Keep the bytes, but a later short range cannot explain an unknown gap.
+      if (overflowEnd === 0) track.coverageOverflowUnknown = true;
+    }
+    if (overflowEnd != null) {
+      track.coverageOverflowEnd = Math.max(track.coverageOverflowEnd ?? 0, overflowEnd);
+    }
     const newRanges: Array<{ start: number; end: number }> = [];
-    if (Array.isArray(bufferedRangesValue) && bufferedRangesValue.length <= 64) {
+    if (Array.isArray(bufferedRangesValue) && bufferedRangesValue.length <= rangeLimit) {
       for (const range of bufferedRangesValue) {
         if (!Array.isArray(range) || range.length !== 2) continue;
         const start = this.validMediaTime(range[0]);
@@ -2120,7 +3129,12 @@ export class MseCacheCaptureRuntime {
         if (start != null && end != null && end >= start) newRanges.push({ start, end });
       }
     }
-    if (newRanges.length === 0 && bufferedStart != null && bufferedEnd != null) {
+    // Only legacy messages without detailed ranges may use the bounding pair.
+    // Empty, invalid or over-budget explicit ranges are not evidence that the
+    // interval between their endpoints was captured. Keep prior coverage and
+    // the stored bytes, but never fill gaps merely because validation rejected
+    // the detailed list (including cumulative MAIN lists exceeding 64 entries).
+    if (bufferedRangesValue === undefined && bufferedStart != null && bufferedEnd != null) {
       if (bufferedEnd >= bufferedStart) newRanges.push({ start: bufferedStart, end: bufferedEnd });
     }
     if (newRanges.length > 0) {
@@ -2136,12 +3150,17 @@ export class MseCacheCaptureRuntime {
           merged.push({ ...range });
         }
       }
-      track.bufferedRanges = merged;
+      // Individually bounded messages can still accumulate disjoint ranges.
+      // Keep the last accepted coverage on overflow, without dropping bytes
+      // or converting gaps into coverage. A later valid union may fit again.
       const first = merged[0];
       const last = merged[merged.length - 1];
-      if (first && last) {
+      if (first && last && merged.length <= rangeLimit) {
+        track.bufferedRanges = merged;
         track.bufferedStart = first.start;
         track.bufferedEnd = last.end;
+      } else if (last) {
+        track.coverageOverflowEnd = Math.max(track.coverageOverflowEnd ?? 0, last.end);
       }
     }
     if (duration != null && duration > 0) track.duration = duration;
@@ -2152,6 +3171,13 @@ export class MseCacheCaptureRuntime {
   }
 
   private getGroupSnapshots(): MseCacheGroupSnapshot[] {
+    // Include first writes to new tracks, which have no persisted bytes yet.
+    const pendingGroups = new Set<string>();
+    if (this.pendingStorageBytes > 0) {
+      for (const track of this.tracks.values()) {
+        if (track.pendingBytes > 0) pendingGroups.add(track.groupId);
+      }
+    }
     return [...groupedTracks([...this.tracks.values()].filter((track) => track.bytes > 0))].map(
       ([groupId, tracks]) => {
         const starts = tracks.flatMap((track) =>
@@ -2176,6 +3202,7 @@ export class MseCacheCaptureRuntime {
               : undefined;
         const commonRanges = commonTrackRanges(tracks);
         const cachedSeconds = continuousCoverageFromBeginning(commonRanges);
+        const overflowCovered = tracks.every(coversReportedOverflow);
         const sourceEnded = this.groupStates.get(groupId)?.sourceEnded === true;
         const hasRequiredInitialization = tracks.every((track) => track.initPresent);
         const startsAtZero = startSeconds != null && startSeconds <= 0.25;
@@ -2187,7 +3214,11 @@ export class MseCacheCaptureRuntime {
           durationSeconds > 0 &&
           cachedSeconds >= durationSeconds - endTolerance;
         const hasContinuousSourceCoverage =
-          sourceEnded && startsAtZero && commonRanges.length === 1 && cachedSeconds > 0;
+          sourceEnded &&
+          this.groupStates.get(groupId)?.archivedEndEvent == null &&
+          startsAtZero &&
+          commonRanges.length === 1 &&
+          cachedSeconds > 0;
         const unsafeTimelineReasons = [
           ...(this.groupStates.get(groupId)?.unsafeTimelineReasons ?? []),
         ];
@@ -2203,6 +3234,14 @@ export class MseCacheCaptureRuntime {
           ...(unsafeTimelineReasons.length === 0 ? {} : { unsafeTimelineReasons }),
           complete:
             this.startedAtBeginning &&
+            !this.admissionStopped &&
+            !this.groupStates.get(groupId)?.liveEndRevoked &&
+            !this.groupStates.get(groupId)?.emptySourceBuffer &&
+            this.groupStates.get(groupId)?.reopeningAfter == null &&
+            !pendingGroups.has(groupId) &&
+            !this.storageFailure &&
+            overflowCovered &&
+            !unsafeTimelineReasons.includes('source-buffer-observation-failed') &&
             hasRequiredInitialization &&
             startsAtZero &&
             (coversDuration || (durationSeconds == null && hasContinuousSourceCoverage)),
@@ -2212,9 +3251,9 @@ export class MseCacheCaptureRuntime {
   }
 
   private bestDownloadableGroupId(groups: readonly MseCacheGroupSnapshot[]): string | undefined {
-    if (this.boundGroupId && groups.some((group) => group.id === this.boundGroupId)) {
-      return this.boundGroupId;
-    }
+    if (this.waitingForTarget) return;
+    if (this.boundGroupId)
+      return groups.some((group) => group.id === this.boundGroupId) ? this.boundGroupId : undefined;
     const ranked = groups
       .map((group) => {
         const tracks = [...this.tracks.values()].filter(
@@ -2267,6 +3306,7 @@ export class MseCacheCaptureRuntime {
     this.groupStates.clear();
     this.capturedBytes = 0;
     this.pendingStorageBytes = 0;
+    this.admissionStopped = false;
     this.inspectedBytes = 0;
     this.startedAtBeginning = false;
     this.storageFailure = undefined;
@@ -2281,7 +3321,11 @@ export class MseCacheCaptureRuntime {
   ): void {
     const generation = this.storageGeneration;
     const byteLength = bytes.byteLength;
+    this.writeBudget.bytes += byteLength;
+    this.writeBudget.appends++;
+    this.pendingStorageBytes += byteLength;
     track.pendingBytes += byteLength;
+    let committed = false;
     const commit = (result: MseCacheAppendResult): void => {
       if (result.persistedBytes !== byteLength) {
         throw new MseCacheStorageError('部分缓存片段未能完整写入。', { code: 'STORAGE_FAILED' });
@@ -2294,6 +3338,9 @@ export class MseCacheCaptureRuntime {
         return;
       }
       if (track.bytes === 0) track.firstSequence = metadata.sequence;
+      const appendWindow = committedAppendWindow(track, metadata.appendWindow);
+      if (appendWindow) track.appendWindow = appendWindow;
+      else delete track.appendWindow;
       track.bytes += result.persistedBytes;
       track.initPresent ||= metadata.initPresent;
       this.updateTrackCoverage(
@@ -2302,12 +3349,14 @@ export class MseCacheCaptureRuntime {
         metadata.bufferedStart,
         metadata.bufferedEnd,
         metadata.duration,
+        metadata.coverageOverflowEnd,
       );
       this.capturedBytes += result.persistedBytes;
+      if (this.admissionStopped) return;
       this.error = undefined;
       this.message = '正在捕获并写入扩展专用磁盘空间；播放越完整，缓存越完整。';
       this.scheduleRender();
-      this.maybeAutoDownloadCompletedGroup(track.groupId);
+      committed = true;
     };
     const handleFailure = (error: unknown): void => {
       // Every storage callback is fenced by a physical storage generation.
@@ -2333,12 +3382,20 @@ export class MseCacheCaptureRuntime {
       this.requestUi('cache');
     };
     const completePending = (): void => {
+      // A clear retires the visible generation immediately, but a skipped or
+      // transferred buffer owns its reservation until this operation settles.
+      this.writeBudget.bytes -= byteLength;
+      this.writeBudget.appends--;
       if (generation !== this.storageGeneration) return;
       if (this.tracks.get(track.id) === track) {
         track.pendingBytes = Math.max(0, track.pendingBytes - byteLength);
       }
       this.pendingStorageBytes = Math.max(0, this.pendingStorageBytes - byteLength);
       this.scheduleRender();
+      if (committed && this.sessionId === sessionId && this.tracks.get(track.id) === track &&
+          !this.storageFailure && track.pendingBytes === 0) {
+        this.maybeAutoDownloadCompletedGroup(track.groupId);
+      }
     };
 
     // The in-memory test/fallback store persists synchronously. Committing its
@@ -2355,6 +3412,9 @@ export class MseCacheCaptureRuntime {
       return;
     }
 
+    // Byte counters belong to the visible generation and reset immediately.
+    // Keep the queued write busy until its actual storage promise and callback settle.
+    this.pendingStorageOperations++;
     const write = this.storageTail.then(async () => {
       if (
         generation !== this.storageGeneration ||
@@ -2365,30 +3425,70 @@ export class MseCacheCaptureRuntime {
       }
       commit(await this.chunkStore.append(sessionId, track.id, bytes));
     });
-    this.storageTail = write.catch(handleFailure).finally(completePending);
+    this.storageTail = write.catch(handleFailure).finally(() => {
+      try {
+        completePending();
+      } finally {
+        this.pendingStorageOperations--;
+      }
+    });
   }
 
   private enqueueSessionCleanup(sessionId: string): void {
-    this.storageTail = this.storageTail
-      .then(() => this.chunkStore.clearSession(sessionId))
-      // Cleanup is best-effort during navigation/teardown; a future session uses
-      // a different deterministic directory and cannot read this stale data.
-      .catch(() => undefined);
+    const generation = this.storageGeneration;
+    this.pendingStorageOperations++;
+    const clear = async () => {
+      try {
+        await this.chunkStore.clearSession(sessionId);
+      } catch {
+        // Teardown may finish after a different capture starts. Only a
+        // generation reusing this session could append to stale track bytes.
+        if (
+          this.destroyed ||
+          this.sessionId !== sessionId ||
+          this.storageGeneration !== generation ||
+          this.status === 'blocked_drm'
+        ) return;
+        this.storageFailure = new MseCacheStorageError('无法清理浏览器磁盘缓存。', {
+          code: 'STORAGE_FAILED',
+        });
+        this.stopGroupAdmission(this.storageFailure.message);
+      } finally {
+        this.pendingStorageOperations--;
+      }
+    };
+    // Memory appends commit inline, so removing their predecessors must also
+    // happen inline. Disk operations remain serialized behind existing writes.
+    this.storageTail =
+      this.chunkStore instanceof MemoryMseCacheChunkStore
+        ? clear()
+        : this.storageTail.then(clear, clear);
   }
 
   private async storedBlob(
     sessionId: string | undefined,
     track: Pick<CapturedTrack, 'id' | 'mime' | 'bytes'>,
+    signal: AbortSignal,
   ): Promise<Blob> {
     if (!sessionId) throw new MseCacheStorageError('缓存会话已结束，请重新从头捕获。');
     await this.storageTail;
+    checkMergeAborted(signal);
     const blobMime = track.mime.split(';', 1)[0]?.trim() || 'application/octet-stream';
-    return this.chunkStore.getBlob(sessionId, track.id, blobMime, track.bytes);
+    const blob = await this.chunkStore.getBlob(sessionId, track.id, blobMime, track.bytes);
+    try {
+      checkMergeAborted(signal);
+    } catch (error) {
+      await this.chunkStore.releaseBlob?.(blob).catch(() => undefined);
+      throw error;
+    }
+    return blob;
   }
 
   private maybeAutoDownloadCompletedGroup(groupId: string): void {
     if (
       !this.autoDownload ||
+      this.groupStates.get(groupId)?.archivedEndEvent != null ||
+      this.groupStates.get(groupId)?.archivedEndRevoked ||
       this.downloading ||
       this.autoDownloadedGroupIds.has(groupId) ||
       this.shouldAutoDownload?.() !== true
@@ -2402,7 +3502,9 @@ export class MseCacheCaptureRuntime {
     );
     if (capturedGroupIds.size !== 1 || !capturedGroupIds.has(groupId)) return;
     this.autoDownloadedGroupIds.add(groupId);
-    void this.downloadCaptured(true).catch(() => this.autoDownloadedGroupIds.delete(groupId));
+    void this.downloadCaptured(true, 'automatic').catch(() =>
+      this.autoDownloadedGroupIds.delete(groupId),
+    );
   }
 
   private clearAfterSuccessfulDownload(): void {
@@ -2451,6 +3553,7 @@ export class MseCacheCaptureRuntime {
   }
 
   private requireControlledReload(reason: string): void {
+    if (this.destroyed) return;
     if (this.status === 'reload_required' && this.recoveryReloadRequested) return;
     this.postControl('stop');
     this.invalidateDownloadOperations();
@@ -2461,14 +3564,29 @@ export class MseCacheCaptureRuntime {
     this.error = reason;
     this.message = `${reason} 正在刷新页面，并从头重新获取播放数据。`;
     this.minimized = false;
+    const generation = this.operationGeneration;
+    const sequence = this.controlOperationSequence;
     this.renderView();
+    if (
+      this.destroyed ||
+      generation !== this.operationGeneration ||
+      sequence !== this.controlOperationSequence
+    )
+      return;
     this.requestUi('cache');
+    if (
+      this.destroyed ||
+      generation !== this.operationGeneration ||
+      sequence !== this.controlOperationSequence
+    )
+      return;
     void this.requestControlledReloadOnce();
   }
 
   private async requestControlledReloadOnce(): Promise<void> {
-    if (this.recoveryReloadRequested) return;
+    if (this.destroyed || this.recoveryReloadRequested) return;
     this.recoveryReloadRequested = true;
+    const operation = this.beginControlOperation();
     if (!this.requestResetAndReloadHandler) {
       this.message = `${this.error ?? '当前页面需要重新连接缓存钩子'} 请点击“删除并从头捕获”刷新后重试。`;
       this.renderView();
@@ -2477,10 +3595,11 @@ export class MseCacheCaptureRuntime {
     try {
       await this.requestResetAndReloadHandler();
     } catch (error) {
+      if (!this.isCurrentControlOperation(operation)) return;
       if (isExtensionContextInvalidatedError(error)) {
         this.message = '插件已更新，正在刷新当前视频页以重新连接…';
         this.renderView();
-        this.reloadInvalidatedContextOnce();
+        this.reloadInvalidatedContextOnce(operation);
         return;
       }
       const detail = error instanceof Error ? error.message : String(error);
@@ -2490,10 +3609,23 @@ export class MseCacheCaptureRuntime {
     }
   }
 
-  private reloadInvalidatedContextOnce(): void {
-    if (this.recoveryReloadRequested) return;
+  private reloadInvalidatedContextOnce(operation: CaptureControlOperation): void {
+    if (
+      !this.isCurrentControlOperation(operation) ||
+      this.contextReloadTimer != null ||
+      this.contextReloadTriggered
+    )
+      return;
+    // The background recovery request and local invalid-context fallback are
+    // distinct attempts. An admitted background request must not suppress this
+    // fallback, but a later command/session must own its own refresh decision.
     this.recoveryReloadRequested = true;
-    this.view.setTimeout(() => this.reloadPage(), 120);
+    this.contextReloadTimer = this.view.setTimeout(() => {
+      this.contextReloadTimer = undefined;
+      if (!this.isCurrentControlOperation(operation)) return;
+      this.contextReloadTriggered = true;
+      this.reloadPage();
+    }, 120);
   }
 
   private armStartAckTimer(): void {
@@ -2528,6 +3660,19 @@ export class MseCacheCaptureRuntime {
     this.clearCaptureTimer();
     this.captureTimer = this.view.setTimeout(() => {
       if (this.status !== 'capturing') return;
+      // A proven ended HEVC window may be awaiting a manual save. Pause
+      // instead of stopping MAIN so a later mutation can still revoke it.
+      if (!this.admissionStopped && this.boundGroupId && this.groupStates.get(this.boundGroupId)?.sourceEnded) {
+        const candidate = this.windowMergeCandidate(
+          [...this.tracks.values()].filter((track) => track.bytes > 0),
+          new Set(this.getGroupSnapshots().filter((g) => g.complete).map((g) => g.id)),
+          'manual',
+        );
+        if (candidate && /codecs="(?:hev1|hvc1)\./u.test(candidate.video.mime)) {
+          this.pause();
+          return;
+        }
+      }
       this.status = 'error';
       this.error = '连续 5 分钟没有收到新的媒体数据，缓存捕获已安全停止。';
       this.message = this.error;
@@ -2537,6 +3682,7 @@ export class MseCacheCaptureRuntime {
   }
 
   private scheduleRender(): void {
+    if (this.destroyed) return;
     if (this.renderTimer != null) return;
     this.renderTimer = this.view.setTimeout(() => {
       this.renderTimer = undefined;

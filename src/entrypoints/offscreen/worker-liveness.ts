@@ -6,36 +6,44 @@ export function superviseMergeWorker(callbacks: {
   terminate: () => void;
 }) {
   let closed = false;
-  let acknowledged = false;
-  let cancelTimer: ReturnType<typeof setTimeout> | undefined;
-  let heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
-  const ackTimer = setTimeout(() => {
-    if (!closed && !acknowledged) callbacks.fail('WORKER_START_TIMEOUT');
-  }, MERGE_RUNTIME_LIMITS.workerAckMs);
+  let wait: 'WORKER_START_TIMEOUT' | 'WORKER_UNRESPONSIVE' | 'cancel' = 'WORKER_START_TIMEOUT';
+  let deadline = performance.now() + MERGE_RUNTIME_LIMITS.workerAckMs;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const close = () => {
     closed = true;
-    clearTimeout(ackTimer);
-    if (heartbeatTimer !== undefined) clearTimeout(heartbeatTimer);
-    if (cancelTimer !== undefined) clearTimeout(cancelTimer);
+    if (timer !== undefined) clearTimeout(timer);
   };
+  const expireIfDue = () => {
+    if (closed) return true;
+    if (performance.now() < deadline) return false;
+    close();
+    if (wait === 'cancel') callbacks.terminate();
+    else callbacks.fail(wait);
+    return true;
+  };
+  const arm = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (!expireIfDue()) arm();
+    }, Math.max(0, Math.ceil(deadline - performance.now())));
+  };
+  arm();
   return {
-    receive() {
-      if (closed) return;
-      acknowledged = true;
-      clearTimeout(ackTimer);
-      if (heartbeatTimer !== undefined) clearTimeout(heartbeatTimer);
-      heartbeatTimer = setTimeout(() => {
-        if (!closed) callbacks.fail('WORKER_UNRESPONSIVE');
-      }, MERGE_RUNTIME_LIMITS.heartbeatIdleMs);
+    receive(renew = true) {
+      // Worker events and timer callbacks use different task queues.
+      if (expireIfDue()) return false;
+      if (renew && wait !== 'cancel') {
+        wait = 'WORKER_UNRESPONSIVE';
+        deadline = performance.now() + MERGE_RUNTIME_LIMITS.heartbeatIdleMs;
+        arm();
+      }
+      return true;
     },
     cancel() {
-      if (closed || cancelTimer !== undefined) return;
-      clearTimeout(ackTimer);
-      if (heartbeatTimer !== undefined) clearTimeout(heartbeatTimer);
-      cancelTimer = setTimeout(() => {
-        close();
-        callbacks.terminate();
-      }, MERGE_RUNTIME_LIMITS.cancelGraceMs);
+      if (closed || wait === 'cancel') return;
+      wait = 'cancel';
+      deadline = performance.now() + MERGE_RUNTIME_LIMITS.cancelGraceMs;
+      arm();
     },
     close,
   };

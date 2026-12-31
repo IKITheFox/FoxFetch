@@ -1,4 +1,6 @@
+import { PosterAdmission } from './poster-admission';
 import { isSessionQuotaError } from '../storage/session-budget';
+import { markExtensionUiHost } from '../../shared/extension-ui-ownership';
 import { t as uiText } from '../../shared/i18n';
 import { subscribeLanguage } from '../../shared/i18n';
 import { messageText } from '../../shared/i18n/legacy-message';
@@ -21,7 +23,7 @@ import { mediaDownloadIcon as DOWNLOAD_ICON } from '../../shared/media-download-
 import { mediaTaskDetailsMarkup } from '../../shared/media-task-details';
 import { createDockMediaCard } from '../../shared/dock-media-card';
 import { createDockVariantControl } from '../../shared/dock-variant-control';
-import { setYouTubeSelectionRefreshing } from '../youtube/selection-view';
+import { setYouTubeSelectionRefreshing } from '../youtube/selection-view-core';
 import { mediaTaskProgressMarkup, updateMediaTaskProgress } from '../../shared/media-task-progress';
 import {
   isYouTubePage,
@@ -29,7 +31,7 @@ import {
   validateYouTubeInspection,
   type YouTubeInspection,
 } from '../youtube/inspection';
-import { disposeYouTubeInspection, renderYouTubeInspection } from '../youtube/presentation';
+import { disposeYouTubeInspection, renderYouTubeInspection } from '../youtube/presentation-core';
 import { closeYouTubeTaskPage } from '../youtube/task-page';
 import { formatTaskBytes } from '../../shared/task-bytes';
 import type {
@@ -40,6 +42,7 @@ import type {
   MergeDockAction,
   MergeDockPathChoice,
   MergeDockView,
+  ObservedHistoryManifestScan,
   PlaybackSettings,
   ThemeMode,
 } from '../../shared/types';
@@ -74,7 +77,17 @@ import {
   type FloatingMediaPlatform,
 } from './floating-product-ui';
 import { siteMediaRouteKey } from '../detector/site-media';
-import { mergeDiagnosticLines } from './merge-diagnostic-ui';
+import { mergeDiagnosticLines, savedTrackNotice } from './merge-diagnostic-ui';
+import { deriveMergePresentation, mergeMuxPhaseLabel } from './merge-presentation';
+import { renderCacheTrackList } from './cache-track-list';
+import { readControllerResourceObservation } from './controller-resource-observation';
+import type { ConsumerObservation } from '../detector/consumer-observation';
+import {
+  createControllerResourceActivity,
+  isControllerResourceActivity,
+  unknownControllerResourceReadiness,
+  type ControllerResourceReadiness,
+} from './controller-resource-activity';
 
 export const FLOATING_CONTROLLER_HOST_ID = 'foxfetch-floating-controller';
 export const TRANSPORT_HOLD_DELAY_MS = 350;
@@ -218,7 +231,9 @@ export interface FloatingControllerOptions {
   onModeChange?: (mode: FloatingMediaDockMode) => void;
   onSelectedMediaChange?: (media: MediaElementInfo | undefined) => void;
   /** Called when the regular-download pane becomes visible or asks for a refresh. */
-  onResourceViewRequest?: (force: boolean) => void | Promise<void>;
+  onResourceViewRequest?: (
+    force: boolean, manifestRefresh?: true, historyManifest?: ObservedHistoryManifestScan,
+  ) => void | Promise<void>;
   /** The caller owns permission prompts, stale-media validation, and actual downloads. */
   onResourceProductDownload?: (
     productId: string,
@@ -617,7 +632,7 @@ const DOCK_STYLES = `
     border-radius: 20px;
     box-shadow: var(--shadow);
     backdrop-filter: blur(20px);
-    transform-origin: var(--origin-x, 90%) var(--origin-y, 90%);
+    transform-origin: 90% 90%;
     animation: panel-open 270ms cubic-bezier(.16, 1, .3, 1) both;
     container: foxfetch-dock / inline-size;
   }
@@ -834,6 +849,7 @@ const DOCK_STYLES = `
   :host([data-merge-stage="complete"]) .merge-state-label { color: var(--success) !important; }
   :host([data-merge-stage="failed"]) .merge-state-label { color: var(--danger) !important; }
   .merge-status { margin: 9px 1px 0; color: var(--danger); font-size: 11px; overflow-wrap: anywhere; }
+  .merge-save-prompt { margin: 9px 1px 0; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
   .merge-status[hidden] { display: none; }
   :host([data-merge-stage="merge"]) .merge-meter span::after,
   :host([data-merge-stage="complete"]) .merge-meter span::after { opacity: 1; }
@@ -907,6 +923,16 @@ function setText(element: Element | null, value: string): void {
   if (element && element.textContent !== value) element.textContent = value;
 }
 
+function setAttributeIfChanged(element: Element | null, name: string, value: string | null): void {
+  if (!element || element.getAttribute(name) === value) return;
+  if (value === null) element.removeAttribute(name);
+  else element.setAttribute(name, value);
+}
+
+function syncDisabled(control: HTMLButtonElement | HTMLInputElement, disabled: boolean): void {
+  if (control.disabled !== disabled) control.disabled = disabled;
+}
+
 export class FloatingPlaybackController {
   readonly host: HTMLElement;
   readonly shadowRoot: ShadowRoot;
@@ -923,7 +949,7 @@ export class FloatingPlaybackController {
   private readonly onModeChange: ((mode: FloatingMediaDockMode) => void) | undefined;
   private readonly onSelectedMediaChange:
     ((media: MediaElementInfo | undefined) => void) | undefined;
-  private readonly onResourceViewRequest: ((force: boolean) => void | Promise<void>) | undefined;
+  private readonly onResourceViewRequest: FloatingControllerOptions['onResourceViewRequest'];
   private readonly onResourceProductDownload:
     | ((
         productId: string,
@@ -944,7 +970,7 @@ export class FloatingPlaybackController {
   private modeBeforeSuppression: FloatingMediaDockMode = 'launcher';
   private minimizedView: { mode: FloatingMediaDockMode; route: string; scroll: number } | undefined;
   private readonly disclosureAnimator: FloatingDisclosureAnimator;
-  private readonly disposeStaticSelection: () => void;
+  private readonly disposeStaticSelection: () => void = () => undefined;
   private readonly transportFeedback = new Map<HTMLButtonElement, Animation>();
   private mergeReturnPending = false;
   private mergeReturnSequence = 0;
@@ -963,6 +989,9 @@ export class FloatingPlaybackController {
     yRatio: 1,
   };
   private positionMutation = 0;
+  private destroyed = false;
+  private readonly resourceActivity = createControllerResourceActivity();
+  private deferredFocusTimer: number | undefined;
   private dragPointerId: number | undefined;
   private dragTarget: 'launcher' | 'panel' | undefined;
   private dragStartX = 0;
@@ -976,6 +1005,7 @@ export class FloatingPlaybackController {
   private bufferTailEnabled = false;
   private bufferTailBinding = '';
   private bufferTailTimer: number | undefined;
+  private bufferTailRequest: symbol | undefined;
   private preventAutoAdvanceEnabled = true;
   private autoAdvanceGuard: AutoAdvanceGuard | undefined;
   private autoAdvanceBindingRetired = false;
@@ -1014,6 +1044,7 @@ export class FloatingPlaybackController {
       }
     | undefined;
   private unsubscribeCache: (() => void) | undefined;
+  private cacheAttachmentSequence = 0;
   private resourceSnapshot: FloatingResourceSnapshot = EMPTY_RESOURCE_SNAPSHOT;
   private resourceRequestPending = false;
   private resourceRequestSequence = 0;
@@ -1024,8 +1055,14 @@ export class FloatingPlaybackController {
   private resourceNavigationEpoch = 0;
   private resourceMediaEpoch = 0;
   private resourceAcceptedSequence = -1;
-  private resourceForceRefreshQueued = false;
+  // Undefined: none; false: read fresh snapshot; true: explicit forced scan.
+  // Preserve one invalidation arriving during a read, without promoting it to force.
+  // 'hidden' owns only the first passive read, before any request has started.
+  private resourceRefreshQueued: boolean | 'manifest' | 'hidden' | undefined;
+  private queuedResourceInvalidation: object | undefined;
+  private queuedHistoryManifest: ObservedHistoryManifestScan | undefined;
   private resourceDownloadingProductId: string | undefined;
+  private resourceDownloadRequest: symbol | undefined;
   private resourceActionError: string | undefined;
   private resourceProductsStale = false;
   private resourceMenuSequence = 0;
@@ -1037,7 +1074,9 @@ export class FloatingPlaybackController {
   private posterBinding: DockPosterBinding | undefined;
   private metadataArtwork: BoundMediaArtwork | undefined;
   private readonly failedPosterUrls = new Set<string>();
-  private readonly previewRenderKeys = new WeakMap<HTMLElement, string>();
+  private readonly posterAdmission = new PosterAdmission(this.failedPosterUrls);
+  private previewRenderKeys = new WeakMap<HTMLElement, string>();
+  private previewImages = new WeakMap<HTMLElement, HTMLImageElement>();
   private mergeDockView: MergeDockView | undefined;
   private downloadActivity: DownloadActivityView | undefined;
   private launcherTaskTimer: number | undefined;
@@ -1068,12 +1107,12 @@ export class FloatingPlaybackController {
     this.resourcePageIdentity = siteMediaRouteKey(doc.URL);
     this.visualViewport = this.view.visualViewport;
     this.host = doc.createElement('div');
+    markExtensionUiHost(this.host);
     this.host.id = FLOATING_CONTROLLER_HOST_ID;
     this.host.setAttribute('role', 'region');
     this.host.setAttribute('aria-label', uiText('E1074', { p1: APP_NAME_EN }));
     this.host.setAttribute('contenteditable', 'false');
     this.shadowRoot = this.host.attachShadow({ mode: 'open' });
-    this.disposeStaticSelection = installShadowStaticTextSelectionGuard(this.shadowRoot);
     this.settings = { ...DEFAULT_SETTINGS.playback, ...options.playback };
     this.themeMode = options.themeMode ?? 'auto';
     this.positionStore = options.positionStore ?? browserPositionStore();
@@ -1090,66 +1129,83 @@ export class FloatingPlaybackController {
     this.positionAnchor.yRatio =
       this.launcherY / Math.max(1, this.view.innerHeight - LAUNCHER_SIZE);
 
-    this.render();
-    updateLocalizedMarkup(this.shadowRoot);
-    this.unsubscribeLanguage = subscribeLanguage(() => {
+    // Complete non-owning setup before acquiring subscriptions/listeners. A
+    // failed constructor is never published to its caller, so it must release
+    // the resources itself rather than relying on a later caller destroy().
+    try {
+      this.disposeStaticSelection = installShadowStaticTextSelectionGuard(this.shadowRoot);
+      this.render();
       updateLocalizedMarkup(this.shadowRoot);
-      this.elementSignature = '';
-      this.update(this.manager.getMediaElements());
-      this.renderResourceSnapshot();
-      this.renderMergeSnapshot();
-      this.renderCacheSnapshot();
-      this.scheduleDockLayout();
-    });
-    this.applyTheme();
-    this.doc.documentElement.append(this.host);
-    this.shadowRoot.addEventListener('click', this.handleClick);
-    this.shadowRoot.addEventListener('change', this.handleChange);
-    this.shadowRoot.addEventListener('input', this.handleRateInput);
-    this.shadowRoot.addEventListener('pointerdown', this.handlePointerDown);
-    this.shadowRoot.addEventListener('pointermove', this.handlePointerMove);
-    this.shadowRoot.addEventListener('pointerup', this.handlePointerUp);
-    this.shadowRoot.addEventListener('pointercancel', this.handlePointerCancel);
-    this.shadowRoot.addEventListener('lostpointercapture', this.handlePointerCancel);
-    this.shadowRoot.addEventListener('dragstart', this.handleNativeDragStart);
-    this.shadowRoot.addEventListener('contextmenu', this.handleTransportContextMenu);
-    this.shadowRoot.addEventListener('pointerover', this.handleTooltipOver);
-    this.shadowRoot.addEventListener('pointerout', this.handleTooltipOut);
-    this.shadowRoot.addEventListener('focusin', this.handleTooltipFocus);
-    this.shadowRoot.addEventListener('focusout', this.handleTooltipOut);
-    this.shadowRoot.addEventListener('pointerover', this.handleLauncherPointerOver);
-    this.shadowRoot.addEventListener('pointerout', this.handleLauncherPointerOut);
-    this.shadowRoot.addEventListener('focusin', this.handleLauncherFocusIn);
-    this.shadowRoot.addEventListener('focusout', this.handleLauncherFocusOut);
-    this.shadowRoot.addEventListener('keydown', this.handleKeyDown);
-    this.shadowRoot.addEventListener('scroll', this.handleDockScroll, true);
-    this.doc.addEventListener('pointerdown', this.handleDocumentPointerDown, true);
-    this.view.addEventListener('resize', this.handleResize);
-    this.view.addEventListener('blur', this.handleInteractionBlur);
-    this.view.addEventListener('pointerup', this.handlePointerUp);
-    this.doc.addEventListener('visibilitychange', this.handleVisibilityChange);
-    this.visualViewport?.addEventListener('resize', this.handleResize);
-    this.visualViewport?.addEventListener('scroll', this.handleResize);
-    this.colorScheme.addEventListener('change', this.handleColorSchemeChange);
-    const panel = this.shadowRoot.querySelector<HTMLElement>('.panel');
-    if (panel && typeof ResizeObserver !== 'undefined') {
-      this.panelResizeObserver = new ResizeObserver(() => this.scheduleDockLayout());
-      this.panelResizeObserver.observe(panel);
-    }
-    this.applyTheme();
-    this.applyLauncherPosition();
-    void this.restorePosition();
+      this.unsubscribeLanguage = subscribeLanguage(() => {
+        updateLocalizedMarkup(this.shadowRoot);
+        this.elementSignature = '';
+        this.update(this.manager.getMediaElements());
+        this.renderResourceSnapshot();
+        this.renderMergeSnapshot();
+        this.renderCacheSnapshot();
+        this.scheduleDockLayout();
+      });
+      this.applyTheme();
+      this.doc.documentElement.append(this.host);
+      this.shadowRoot.addEventListener('click', this.handleClick);
+      this.shadowRoot.addEventListener('change', this.handleChange);
+      this.shadowRoot.addEventListener('input', this.handleRateInput);
+      this.shadowRoot.addEventListener('pointerdown', this.handlePointerDown);
+      this.shadowRoot.addEventListener('pointermove', this.handlePointerMove);
+      this.shadowRoot.addEventListener('pointerup', this.handlePointerUp);
+      this.shadowRoot.addEventListener('pointercancel', this.handlePointerCancel);
+      this.shadowRoot.addEventListener('lostpointercapture', this.handlePointerCancel);
+      this.shadowRoot.addEventListener('dragstart', this.handleNativeDragStart);
+      this.shadowRoot.addEventListener('contextmenu', this.handleTransportContextMenu);
+      this.shadowRoot.addEventListener('pointerover', this.handleTooltipOver);
+      this.shadowRoot.addEventListener('pointerout', this.handleTooltipOut);
+      this.shadowRoot.addEventListener('focusin', this.handleTooltipFocus);
+      this.shadowRoot.addEventListener('focusout', this.handleTooltipOut);
+      this.shadowRoot.addEventListener('pointerover', this.handleLauncherPointerOver);
+      this.shadowRoot.addEventListener('pointerout', this.handleLauncherPointerOut);
+      this.shadowRoot.addEventListener('focusin', this.handleLauncherFocusIn);
+      this.shadowRoot.addEventListener('focusout', this.handleLauncherFocusOut);
+      this.shadowRoot.addEventListener('keydown', this.handleKeyDown);
+      this.shadowRoot.addEventListener('scroll', this.handleDockScroll, true);
+      this.doc.addEventListener('pointerdown', this.handleDocumentPointerDown, true);
+      this.view.addEventListener('resize', this.handleResize);
+      this.view.addEventListener('blur', this.handleInteractionBlur);
+      this.view.addEventListener('pointerup', this.handlePointerUp);
+      this.doc.addEventListener('visibilitychange', this.handleVisibilityChange);
+      this.visualViewport?.addEventListener('resize', this.handleResize);
+      this.visualViewport?.addEventListener('scroll', this.handleResize);
+      this.colorScheme.addEventListener('change', this.handleColorSchemeChange);
+      const panel = this.shadowRoot.querySelector<HTMLElement>('.panel');
+      if (panel && typeof ResizeObserver !== 'undefined') {
+        this.panelResizeObserver = new ResizeObserver(() => this.scheduleDockLayout());
+        this.panelResizeObserver.observe(panel);
+      }
+      this.applyTheme();
+      this.applyLauncherPosition();
+      void this.restorePosition();
 
-    this.attachCacheCapture(options.cacheCapture ?? getMseCacheCaptureRuntime(doc));
-    this.update(this.manager.getMediaElements());
-    if (options.initialMode) this.setMode(options.initialMode);
-    this.navigationPanelIntent = new NavigationPanelIntent(doc);
-    const restoreNavigationPanel = this.navigationPanelIntent.restore();
-    if (restoreNavigationPanel && this.settings.showController) {
-      this.setMode('playback');
-      this.scheduleNavigationPanelExpiry();
+      this.attachCacheCapture(options.cacheCapture ?? getMseCacheCaptureRuntime(doc));
+      this.update(this.manager.getMediaElements());
+      if (options.initialMode) this.setMode(options.initialMode);
+      this.navigationPanelIntent = new NavigationPanelIntent(doc);
+      const restoreNavigationPanel = this.navigationPanelIntent.restore();
+      if (restoreNavigationPanel && this.settings.showController) {
+        this.setMode('playback');
+        this.scheduleNavigationPanelExpiry();
+      }
+      if (!this.settings.showController) this.setMode('hidden');
+    } catch (error) {
+      try {
+        this.destroy();
+      } catch (cleanupError) {
+        throw new AggregateError(
+          [error, cleanupError],
+          'Floating controller initialization failed',
+          { cause: cleanupError },
+        );
+      }
+      throw error;
     }
-    if (!this.settings.showController) this.setMode('hidden');
   }
 
   getMode(): FloatingMediaDockMode {
@@ -1157,6 +1213,7 @@ export class FloatingPlaybackController {
   }
 
   async openSettings(token: string, section?: 'permissions'): Promise<void> {
+    if (this.destroyed) throw new DOMException('Controller destroyed', 'AbortError');
     if (this.settingsFrame) {
       if (section) this.settingsFrame.section();
       return this.settingsFrame.ready;
@@ -1169,47 +1226,87 @@ export class FloatingPlaybackController {
       const style = this.doc.createElement('style');
       style.textContent =
         ':host([data-settings-open]){display:block!important}:host([data-settings-open]) .launcher{display:none!important}:host([data-settings-open]) .panel{display:flex!important;height:85dvh;max-height:85dvh;overflow:clip;overflow-anchor:none}:host([data-settings-open]) .panel > :not(.settings-frame-container){display:none!important}.settings-frame-container{display:block;flex:1;min-height:0;width:100%;height:100%}';
-      this.shadowRoot.append(style);
       const children = Array.from(panel.children) as HTMLElement[];
       const previousInert = children.map((child) => child.inert);
-      children.forEach((child) => {
-        child.inert = true;
-      });
-      panel.append(container);
-      this.host.dataset.settingsOpen = 'true';
-      this.host.hidden = false;
-      this.applyPanelPosition();
+      let closed = false;
       const close = () => {
-        this.settingsFrame?.dispose();
+        if (closed) return;
+        closed = true;
+        const frame = this.settingsFrame;
         this.settingsFrame = undefined;
         this.settingsOpening = undefined;
-        delete this.host.dataset.settingsOpen;
-        panel.style.removeProperty('width');
-        panel.style.removeProperty('height');
-        panel.style.removeProperty('max-height');
-        style.remove();
-        children.forEach((child, index) => {
-          child.inert = previousInert[index]!;
+        const errors: unknown[] = [];
+        const release = (action: () => void) => {
+          try {
+            action();
+          } catch (error) {
+            errors.push(error);
+          }
+        };
+        release(() => frame?.dispose());
+        // Mount can reject before returning a frame/disposer. The host still
+        // owns the container, inert state and temporary presentation style.
+        release(() => container.remove());
+        release(() => {
+          delete this.host.dataset.settingsOpen;
         });
-        this.mode = this.settings.showController ? this.resolveAvailableMode(this.mode) : 'hidden';
-        this.syncMode();
+        release(() => {
+          panel.style.removeProperty('width');
+        });
+        release(() => {
+          panel.style.removeProperty('height');
+        });
+        release(() => {
+          panel.style.removeProperty('max-height');
+        });
+        release(() => style.remove());
+        children.forEach((child, index) => {
+          release(() => {
+            child.inert = previousInert[index]!;
+          });
+        });
+        if (!this.destroyed) {
+          release(() => {
+            this.mode = this.settings.showController
+              ? this.resolveAvailableMode(this.mode)
+              : 'hidden';
+            this.syncMode();
+          });
+        }
+        if (errors.length === 1) throw errors[0];
+        if (errors.length) throw new AggregateError(errors, 'Settings host cleanup failed');
       };
-      this.settingsFrame = await mountSettingsFrame(container, {
-        token,
-        ...(section ? { section } : {}),
-        onClose: close,
-        onDrag: (dx, dy) => {
-          const rect = panel.getBoundingClientRect();
-          this.panelDragPosition = { left: rect.left + dx, top: rect.top + dy };
-          this.applyPanelPosition();
-          this.capturePositionAnchor('free');
-          void this.persistPosition();
-        },
-      });
       try {
+        this.shadowRoot.append(style);
+        children.forEach((child) => {
+          child.inert = true;
+        });
+        panel.append(container);
+        this.host.dataset.settingsOpen = 'true';
+        this.host.hidden = false;
+        this.applyPanelPosition();
+        this.settingsFrame = await mountSettingsFrame(container, {
+          token,
+          ...(section ? { section } : {}),
+          onClose: close,
+          onDrag: (dx, dy) => {
+            const rect = panel.getBoundingClientRect();
+            this.panelDragPosition = { left: rect.left + dx, top: rect.top + dy };
+            this.applyPanelPosition();
+            this.capturePositionAnchor('free');
+            void this.persistPosition();
+          },
+        });
+        if (this.destroyed) this.settingsFrame.dispose();
         await this.settingsFrame.ready;
       } catch (error) {
-        close();
+        try {
+          close();
+        } catch (cleanupError) {
+          throw new AggregateError([error, cleanupError], 'Settings open and host cleanup failed', {
+            cause: cleanupError,
+          });
+        }
         throw error;
       }
     })().finally(() => {
@@ -1293,6 +1390,7 @@ export class FloatingPlaybackController {
 
   /** Open the in-page merge task without exposing media URLs or durable job ids. */
   openMerge(view: MergeDockView): void {
+    if (this.destroyed) return;
     this.userDismissed = false;
     if (!shouldAcceptMergeDockView(this.mergeDockView, view, { allowTaskChange: true })) return;
     if (this.mode !== 'merge') this.mergeDiagnosticsIdentity = undefined;
@@ -1311,7 +1409,7 @@ export class FloatingPlaybackController {
 
   /** Apply a background-owned sanitized view update for the current merge task. */
   setMergeSnapshot(view: MergeDockView): void {
-    if (!shouldAcceptMergeDockView(this.mergeDockView, view)) return;
+    if (this.destroyed || !shouldAcceptMergeDockView(this.mergeDockView, view)) return;
     if (
       (view.state === 'completed' || view.state === 'failed' || view.state === 'cancelled') &&
       (view.state !== this.mergeDockView?.state ||
@@ -1329,153 +1427,401 @@ export class FloatingPlaybackController {
     this.mergeActionError = undefined;
     this.renderMergeSnapshot();
     if (this.mode === 'merge') this.syncMode();
+    this.resumeHiddenResourceRead();
   }
 
   /** Metadata was tied to the Agent's admitted player; revalidate again when painting. */
   setArtwork(artwork: BoundMediaArtwork | undefined): void {
-    if (JSON.stringify(this.metadataArtwork) === JSON.stringify(artwork)) return;
+    if (this.destroyed || JSON.stringify(this.metadataArtwork) === JSON.stringify(artwork)) return;
     this.metadataArtwork = artwork;
     this.refreshPosterSurfaces();
   }
 
   /** Passive URL-free status; cannot open or switch the user's current view. */
   setDownloadActivity(activity: DownloadActivityView): void {
-    if (
-      activity.pageIdentity !== this.resourcePageIdentity ||
-      activity.pageIdentity !== siteMediaRouteKey(this.doc.URL) ||
-      activity.mediaEpoch !== this.resourceMediaEpoch ||
-      !Number.isSafeInteger(activity.revision) ||
-      activity.revision < 0 ||
-      !Number.isFinite(activity.updatedAt) ||
-      !Number.isSafeInteger(activity.activeCount) ||
-      activity.activeCount < 0 ||
-      (this.downloadActivity && activity.revision <= this.downloadActivity.revision)
-    )
-      return;
-    this.downloadActivity = { ...activity, updatedAt: Math.min(Date.now(), activity.updatedAt) };
-    this.renderLauncherStatus();
+    if (this.destroyed) return;
+    const resourceActivityTicket = this.resourceActivity.begin('dispatch');
+    try {
+      if (
+        activity.pageIdentity !== this.resourcePageIdentity ||
+        activity.pageIdentity !== siteMediaRouteKey(this.doc.URL) ||
+        activity.mediaEpoch !== this.resourceMediaEpoch ||
+        !Number.isSafeInteger(activity.revision) ||
+        activity.revision < 0 ||
+        !Number.isFinite(activity.updatedAt) ||
+        !Number.isSafeInteger(activity.activeCount) ||
+        activity.activeCount < 0 ||
+        (this.downloadActivity && activity.revision <= this.downloadActivity.revision)
+      )
+        return;
+      this.downloadActivity = { ...activity, updatedAt: Math.min(Date.now(), activity.updatedAt) };
+      this.renderLauncherStatus();
+      if (activity.activeCount !== 0 || activity.state !== 'idle') this.resumeHiddenResourceRead();
+    } finally {
+      this.resourceActivity.end(resourceActivityTicket);
+    }
   }
 
-  /** Replace the sanitized regular-download view without exposing raw media URLs to the page. */
-  setResourceSnapshot(snapshot: FloatingResourceSnapshot): void {
-    const currentPageIdentity = siteMediaRouteKey(this.doc.URL);
-    const pageIdentity = snapshot.pageIdentity ?? currentPageIdentity;
-    if (pageIdentity !== currentPageIdentity || pageIdentity !== this.resourcePageIdentity) return;
+  /** Apply a sanitized resource view and report whether that application is still current. */
+  setResourceSnapshot(snapshot: FloatingResourceSnapshot): boolean {
+    if (this.destroyed) return false;
+    const resourceActivityTicket = this.resourceActivity.begin('dispatch');
+    try {
+      const currentPageIdentity = siteMediaRouteKey(this.doc.URL);
+      const pageIdentity = snapshot.pageIdentity ?? currentPageIdentity;
+      if (pageIdentity !== currentPageIdentity || pageIdentity !== this.resourcePageIdentity)
+        return false;
 
-    const navigationEpoch = snapshot.navigationEpoch ?? this.resourceNavigationEpoch;
-    const mediaEpoch = snapshot.mediaEpoch ?? this.resourceMediaEpoch;
-    if (navigationEpoch < this.resourceNavigationEpoch) return;
-    if (navigationEpoch === this.resourceNavigationEpoch && mediaEpoch < this.resourceMediaEpoch) {
-      return;
-    }
-    const generationAdvanced =
-      navigationEpoch > this.resourceNavigationEpoch || mediaEpoch > this.resourceMediaEpoch;
-    const sequence = snapshot.sequence ?? snapshot.requestSequence;
-    if (!generationAdvanced && sequence != null && sequence < this.resourceAcceptedSequence) {
-      return;
-    }
+      const navigationEpoch = snapshot.navigationEpoch ?? this.resourceNavigationEpoch;
+      const mediaEpoch = snapshot.mediaEpoch ?? this.resourceMediaEpoch;
+      if (navigationEpoch < this.resourceNavigationEpoch) return false;
+      if (
+        navigationEpoch === this.resourceNavigationEpoch &&
+        mediaEpoch < this.resourceMediaEpoch
+      ) {
+        return false;
+      }
+      const generationAdvanced =
+        navigationEpoch > this.resourceNavigationEpoch || mediaEpoch > this.resourceMediaEpoch;
+      const sequence = snapshot.sequence ?? snapshot.requestSequence;
+      if (!generationAdvanced && sequence != null && sequence < this.resourceAcceptedSequence) {
+        return false;
+      }
 
-    if (generationAdvanced) {
-      this.resourceAcceptedSequence = -1;
-      this.posterBinding = undefined;
-      this.metadataArtwork = undefined;
-      this.downloadActivity = undefined;
-      this.failedPosterUrls.clear();
-      this.resourceQualitySelections.clear();
-    }
-    this.resourcePageIdentity = pageIdentity;
-    this.resourceNavigationEpoch = navigationEpoch;
-    this.resourceMediaEpoch = mediaEpoch;
-    if (sequence != null) this.resourceAcceptedSequence = sequence;
-    // Scans intentionally publish a short loading window before manifest and
-    // network observations converge. Keep the last committed products for the
-    // same generation so live controls are stale-while-revalidate rather than
-    // being destroyed and recreated on every poll.
-    const preserveCommittedProducts =
-      !generationAdvanced &&
-      snapshot.status === 'loading' &&
-      snapshot.products.length === 0 &&
-      this.resourceSnapshot.products.length > 0;
-    const sourceProducts = preserveCommittedProducts
-      ? this.resourceSnapshot.products
-      : snapshot.products;
-    this.resourceProductsStale = preserveCommittedProducts;
-    const next: FloatingResourceSnapshot = {
-      status: snapshot.status,
-      products: sourceProducts.map((product) => ({
-        ...product,
-        options: product.options.map((option) => ({ ...option })),
-        ...(product.qualities
-          ? { qualities: product.qualities.map((quality) => ({ ...quality })) }
-          : {}),
-      })),
-      ...(snapshot.navigationEpoch == null ? {} : { navigationEpoch: snapshot.navigationEpoch }),
-      ...(snapshot.mediaEpoch == null ? {} : { mediaEpoch: snapshot.mediaEpoch }),
-      ...(sequence == null ? {} : { sequence }),
-      ...(snapshot.pageIdentity ? { pageIdentity: snapshot.pageIdentity } : {}),
-      ...(snapshot.revision ? { revision: snapshot.revision } : {}),
-      ...(snapshot.message ? { message: snapshot.message } : {}),
-      ...(snapshot.error ? { error: snapshot.error } : {}),
-      ...(snapshot.youtube
-        ? { youtube: snapshot.youtube }
-        : !generationAdvanced && snapshot.status === 'loading' && this.resourceSnapshot.youtube
-          ? { youtube: this.resourceSnapshot.youtube }
-          : {}),
-    };
-    this.resourceSnapshot = next;
-    this.resourceSnapshotMutationSequence += 1;
-    if (next.status === 'ready' || next.products.length > 0) this.cancelResourceRetry();
-    this.resourceActionError = undefined;
-    this.renderResourceSnapshot(generationAdvanced);
-    if (
-      next.products.length > 0 &&
-      this.settings.showController &&
-      !this.userDismissed &&
-      this.mode === 'hidden'
-    ) {
-      this.setMode('launcher');
+      if (generationAdvanced) {
+        this.resourceDownloadRequest = undefined;
+        this.resourceDownloadingProductId = undefined;
+        this.resourceAcceptedSequence = -1;
+        this.posterBinding = undefined;
+        this.metadataArtwork = undefined;
+        this.downloadActivity = undefined;
+        this.posterAdmission.clear();
+        this.resourceQualitySelections.clear();
+      }
+      this.resourcePageIdentity = pageIdentity;
+      this.resourceNavigationEpoch = navigationEpoch;
+      this.resourceMediaEpoch = mediaEpoch;
+      if (sequence != null) this.resourceAcceptedSequence = sequence;
+      // Scans intentionally publish a short loading window before manifest and
+      // network observations converge. Keep the last committed products for the
+      // same generation so live controls are stale-while-revalidate rather than
+      // being destroyed and recreated on every poll.
+      const preserveCommittedProducts =
+        !generationAdvanced &&
+        snapshot.status === 'loading' &&
+        snapshot.products.length === 0 &&
+        this.resourceSnapshot.products.length > 0;
+      const sourceProducts = preserveCommittedProducts
+        ? this.resourceSnapshot.products
+        : snapshot.products;
+      this.resourceProductsStale = preserveCommittedProducts;
+      const next: FloatingResourceSnapshot = {
+        status: snapshot.status,
+        products: sourceProducts.map((product) => ({
+          ...product,
+          options: product.options.map((option) => ({ ...option })),
+          ...(product.qualities
+            ? { qualities: product.qualities.map((quality) => ({ ...quality })) }
+            : {}),
+        })),
+        ...(snapshot.navigationEpoch == null ? {} : { navigationEpoch: snapshot.navigationEpoch }),
+        ...(snapshot.mediaEpoch == null ? {} : { mediaEpoch: snapshot.mediaEpoch }),
+        ...(sequence == null ? {} : { sequence }),
+        ...(snapshot.pageIdentity ? { pageIdentity: snapshot.pageIdentity } : {}),
+        ...(snapshot.revision ? { revision: snapshot.revision } : {}),
+        ...(snapshot.message ? { message: snapshot.message } : {}),
+        ...(snapshot.error ? { error: snapshot.error } : {}),
+        ...(snapshot.youtube
+          ? { youtube: snapshot.youtube }
+          : !generationAdvanced && snapshot.status === 'loading' && this.resourceSnapshot.youtube
+            ? { youtube: this.resourceSnapshot.youtube }
+            : {}),
+      };
+      this.resourceSnapshot = next;
+      if (this.resourceRefreshQueued === 'hidden') this.resourceRefreshQueued = undefined;
+      this.resourceSnapshotMutationSequence += 1;
+      if (next.status === 'ready' || next.products.length > 0) this.cancelResourceRetry();
+      this.resourceActionError = undefined;
+      this.renderResourceSnapshot(generationAdvanced);
+      if (
+        next.products.length > 0 &&
+        this.settings.showController &&
+        !this.userDismissed &&
+        this.mode === 'hidden'
+      ) {
+        this.setMode('launcher');
+      }
+      return !this.destroyed && this.resourceSnapshot === next;
+    } finally {
+      this.resourceActivity.end(resourceActivityTicket);
     }
   }
 
   /** Immediately removes a stale SPA generation before the next background snapshot arrives. */
   clearResourceSnapshotForNavigation(context?: FloatingResourceContext): void {
-    this.cacheFilenameDraft = undefined;
-    this.cancelTransport();
-    this.cancelRateDraft();
-    this.hideTooltip();
-    this.resourcePageIdentity = context?.pageIdentity ?? siteMediaRouteKey(this.doc.URL);
-    if (context) {
-      this.resourceNavigationEpoch = context.navigationEpoch;
-      this.resourceMediaEpoch = context.mediaEpoch;
+    const resourceActivityTicket = this.resourceActivity.begin('dispatch');
+    try {
+      this.cacheFilenameDraft = undefined;
+      this.cancelTransport();
+      this.cancelRateDraft();
+      this.hideTooltip();
+      this.resourcePageIdentity = context?.pageIdentity ?? siteMediaRouteKey(this.doc.URL);
+      if (context) {
+        this.resourceNavigationEpoch = context.navigationEpoch;
+        this.resourceMediaEpoch = context.mediaEpoch;
+      }
+      this.resourceAcceptedSequence = -1;
+      this.resourceSnapshotMutationSequence += 1;
+      this.activeResourceRequestSequence = undefined;
+      this.resourceRefreshQueued = undefined;
+      this.queuedResourceInvalidation = undefined;
+      this.queuedHistoryManifest = undefined;
+      this.cancelResourceRetry();
+      this.resourceSnapshot = {
+        status: 'idle',
+        products: [],
+        navigationEpoch: this.resourceNavigationEpoch,
+        mediaEpoch: this.resourceMediaEpoch,
+        pageIdentity: this.resourcePageIdentity,
+      };
+      this.resourceRequestPending = false;
+      this.resourceDownloadRequest = undefined;
+      this.resourceDownloadingProductId = undefined;
+      this.resourceProductsStale = false;
+      this.resourceQualitySelections.clear();
+      this.resourceActionError = undefined;
+      this.posterBinding = undefined;
+      this.posterAdmission.clear();
+      this.metadataArtwork = undefined;
+      this.downloadActivity = undefined;
+      this.closeProductMenus();
+      this.closeDockVariantSelects();
+      this.renderResourceSnapshot(true);
+    } finally {
+      this.resourceActivity.end(resourceActivityTicket);
     }
-    this.resourceAcceptedSequence = -1;
-    this.resourceSnapshotMutationSequence += 1;
-    this.activeResourceRequestSequence = undefined;
-    this.resourceForceRefreshQueued = false;
-    this.cancelResourceRetry();
-    this.resourceSnapshot = {
-      status: 'idle',
-      products: [],
-      navigationEpoch: this.resourceNavigationEpoch,
-      mediaEpoch: this.resourceMediaEpoch,
-      pageIdentity: this.resourcePageIdentity,
-    };
-    this.resourceRequestPending = false;
-    this.resourceDownloadingProductId = undefined;
-    this.resourceProductsStale = false;
-    this.resourceQualitySelections.clear();
-    this.resourceActionError = undefined;
-    this.posterBinding = undefined;
-    this.failedPosterUrls.clear();
-    this.metadataArtwork = undefined;
-    this.downloadActivity = undefined;
-    this.closeProductMenus();
-    this.closeDockVariantSelects();
-    this.renderResourceSnapshot(true);
   }
 
-  refreshResources(): void {
-    void this.requestResourceSnapshot(true);
+  /** No stale cards or grants can be exposed before the first request. */
+  deferInitialResourceRead(context: FloatingResourceContext): boolean {
+    if (
+      this.destroyed ||
+      !this.onResourceViewRequest ||
+      this.doc.visibilityState !== 'hidden' ||
+      (this.mode !== 'launcher' && this.mode !== 'playback') ||
+      this.minimizedView ||
+      this.settingsOpening ||
+      this.settingsFrame ||
+      this.mergeDockView ||
+      this.cacheSnapshot.status !== 'idle' ||
+      (this.downloadActivity &&
+        (this.downloadActivity.activeCount !== 0 || this.downloadActivity.state !== 'idle')) ||
+      context.pageIdentity !== this.resourcePageIdentity ||
+      context.pageIdentity !== siteMediaRouteKey(this.doc.URL) ||
+      context.navigationEpoch !== this.resourceNavigationEpoch ||
+      context.mediaEpoch !== this.resourceMediaEpoch ||
+      this.resourceRequestSequence !== 0 ||
+      this.resourceAcceptedSequence !== -1 ||
+      this.resourceRequestPending ||
+      this.activeResourceRequestSequence !== undefined ||
+      (this.resourceRefreshQueued !== undefined && this.resourceRefreshQueued !== 'hidden') ||
+      this.resourceRetryTimer !== undefined ||
+      this.resourceDownloadRequest ||
+      this.resourceDownloadingProductId ||
+      this.resourceActionError ||
+      this.resourceQualitySelections.size !== 0 ||
+      this.resourceSnapshot.status !== 'idle' ||
+      this.resourceSnapshot.products.length !== 0 ||
+      !this.mediaElements.some((element) => element.kind === 'video') ||
+      this.mediaElements.some((element) => !element.paused)
+    )
+      return false;
+    this.resourceRefreshQueued = 'hidden';
+    return true;
+  }
+
+  /** Only a previously deferred, still unopened view can omit card delivery. */
+  hasDeferredInitialRead(context: FloatingResourceContext): boolean {
+    return this.resourceRefreshQueued === 'hidden' && this.deferInitialResourceRead(context);
+  }
+
+  private resumeHiddenResourceRead(): void {
+    if (this.resourceRefreshQueued !== 'hidden') return;
+    this.resourceRefreshQueued = undefined;
+    if (!this.destroyed && this.resourcePageIdentity === siteMediaRouteKey(this.doc.URL))
+      this.refreshResources(false);
+  }
+
+  refreshResources(force = true, manifestRefresh?: true, historyManifest?: ObservedHistoryManifestScan, invalidation?: object): void {
+    void this.requestResourceSnapshot(force, 0, true, manifestRefresh, historyManifest, invalidation);
+  }
+
+  /** Bind the response to the active UI request, including same-route resets. */
+  captureResourceResponse() {
+    const request = this.activeResourceRequestSequence;
+    const mutation = this.resourceSnapshotMutationSequence;
+    let loading: FloatingResourceSnapshot | undefined = this.resourceSnapshot;
+    const navigation = this.resourceNavigationEpoch;
+    const media = this.resourceMediaEpoch;
+    const page = this.resourcePageIdentity;
+    const apply = FloatingPlaybackController.prototype.setResourceSnapshot;
+    if (
+      this.destroyed ||
+      request === undefined ||
+      !this.resourceRequestPending ||
+      loading.status !== 'loading' ||
+      this.setResourceSnapshot !== apply
+    )
+      return;
+
+    const ownsContext = () =>
+      !this.destroyed &&
+      this.resourceNavigationEpoch === navigation &&
+      this.resourceMediaEpoch === media &&
+      this.resourcePageIdentity === page;
+    let adopted: FloatingResourceSnapshot | undefined;
+    return {
+      apply: (snapshot: FloatingResourceSnapshot) => {
+        const previous = loading;
+        loading = undefined;
+        if (
+          !previous ||
+          !ownsContext() ||
+          this.activeResourceRequestSequence !== request ||
+          !this.resourceRequestPending ||
+          this.resourceSnapshot !== previous ||
+          this.resourceSnapshotMutationSequence !== mutation ||
+          this.setResourceSnapshot !== apply
+        )
+          return false;
+        if (!apply.call(this, snapshot)) return false;
+        if (
+          snapshot.status === 'ready' &&
+          this.resourceSnapshot.status === 'ready' &&
+          this.resourceSnapshotMutationSequence === mutation + 1 &&
+          this.activeResourceRequestSequence === request &&
+          ownsContext()
+        )
+          adopted = this.resourceSnapshot;
+        return true;
+      },
+      current: () =>
+        adopted !== undefined &&
+        this.resourceSnapshot === adopted &&
+        this.resourceSnapshotMutationSequence === mutation + 1 &&
+        ownsContext(),
+      consumeInvalidation: (invalidation: object) => {
+        if (
+          adopted === undefined ||
+          this.resourceSnapshot !== adopted ||
+          this.resourceSnapshotMutationSequence !== mutation + 1 ||
+          !ownsContext() ||
+          this.activeResourceRequestSequence !== request ||
+          this.resourceRefreshQueued !== false ||
+          this.queuedResourceInvalidation !== invalidation
+        ) return;
+        this.resourceRefreshQueued = undefined;
+        this.queuedResourceInvalidation = undefined;
+      },
+    };
+  }
+
+  /** Complete only for the bounded local resource-input domain. No business
+   * request/render/selection is invoked, and no Worker/whole-Controller or
+   * native-source/permission authority is established by this observation. */
+  readResourceConsumerObservation(): ConsumerObservation {
+    return readControllerResourceObservation(
+      this,
+      FloatingPlaybackController.prototype,
+      retainedControllerResourceReadiness,
+    );
+  }
+
+  /** Pure local facts only: no DOM scan, render, quality selection or IO.
+   * Missing/accessor/unknown inputs refuse readiness, never ordinary business.
+   * No tokens, URLs, DOM/function/Promise identities leave this local method.
+   */
+  readResourceWorkflowReadiness(): ControllerResourceReadiness {
+    let activity: ReturnType<typeof createControllerResourceActivity> | undefined;
+    let readActivity: ((facts: unknown) => ControllerResourceReadiness) | undefined;
+    const data = (value: unknown, key: string): unknown => {
+      if (!value || typeof value !== 'object') throw new Error('Unknown resource owner');
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (!descriptor || !Object.hasOwn(descriptor, 'value'))
+        throw new Error('Accessor resource input');
+      return descriptor.value;
+    };
+    const boolean = (key: string): boolean => {
+      const value = data(this, key);
+      if (typeof value !== 'boolean') throw new Error('Unknown resource flag');
+      return value;
+    };
+    try {
+      activity = data(this, 'resourceActivity') as typeof activity;
+      if (!isControllerResourceActivity(activity)) return unknownControllerResourceReadiness();
+      const reader = data(activity, 'read');
+      if (typeof reader !== 'function') return unknownControllerResourceReadiness();
+      readActivity = reader as typeof readActivity;
+      const snapshot = data(this, 'resourceSnapshot');
+      const status = data(snapshot, 'status');
+      if (!['idle', 'loading', 'ready', 'error'].includes(status as string))
+        throw new Error('Unknown resource status');
+      const products = data(snapshot, 'products');
+      if (!Array.isArray(products) || Object.getPrototypeOf(products) !== Array.prototype)
+        throw new Error('Unknown resource products');
+      const productsCount = data(products, 'length');
+      const selections = data(this, 'resourceQualitySelections');
+      if (
+        !selections ||
+        Object.getPrototypeOf(selections) !== Map.prototype ||
+        Reflect.ownKeys(selections).length !== 0
+      )
+        throw new Error('Unknown resource intent');
+      const size = Object.getOwnPropertyDescriptor(Map.prototype, 'size')?.get;
+      if (!size) throw new Error('Unknown Map size');
+      const qualityIntentCount: unknown = Reflect.apply(size, selections, []);
+      const queued = data(this, 'resourceRefreshQueued');
+      if (queued !== undefined && typeof queued !== 'boolean' && queued !== 'manifest' && queued !== 'hidden')
+        throw new Error('Unknown resource queue');
+      return Reflect.apply(readActivity!, activity, [
+        {
+          destroyed: boolean('destroyed'),
+          requestPending: boolean('resourceRequestPending'),
+          activeRequest: data(this, 'activeResourceRequestSequence') !== undefined,
+          queuedRead: queued === false || queued === 'hidden',
+          queuedForce: queued === true || queued === 'manifest',
+          retryScheduled: data(this, 'resourceRetryTimer') !== undefined,
+          deferredPresentation: boolean('resourceProductRenderPending'),
+          renderScheduled: data(this, 'pendingResourceRenderTimer') !== undefined,
+          downloadPending: data(this, 'resourceDownloadRequest') !== undefined,
+          downloadingProduct: data(this, 'resourceDownloadingProductId') !== undefined,
+          productsStale: boolean('resourceProductsStale'),
+          snapshotLoading: status === 'loading',
+          focusScheduled: data(this, 'deferredFocusTimer') !== undefined,
+          layoutScheduled: data(this, 'layoutTimer') !== undefined,
+          launcherTaskScheduled: data(this, 'launcherTaskTimer') !== undefined,
+          actionError: data(this, 'resourceActionError') !== undefined,
+          productsPresent: typeof productsCount === 'number' && productsCount > 0,
+          qualityIntentPresent: typeof qualityIntentCount === 'number' && qualityIntentCount > 0,
+          requestSequence: data(this, 'resourceRequestSequence'),
+          mutationSequence: data(this, 'resourceSnapshotMutationSequence'),
+          navigationEpoch: data(this, 'resourceNavigationEpoch'),
+          mediaEpoch: data(this, 'resourceMediaEpoch'),
+          acceptedSequence: data(this, 'resourceAcceptedSequence'),
+          menuSequence: data(this, 'resourceMenuSequence'),
+          productsCount,
+          qualityIntentCount,
+        },
+      ]);
+    } catch {
+      try {
+        return readActivity
+          ? Reflect.apply(readActivity, activity, [undefined])
+          : unknownControllerResourceReadiness();
+      } catch {
+        return unknownControllerResourceReadiness();
+      }
+    }
   }
 
   collapse(): void {
@@ -1571,17 +1917,33 @@ export class FloatingPlaybackController {
   }
 
   attachCacheCapture(runtime: MseCacheCaptureRuntime | undefined): void {
+    if (this.destroyed) return;
+    // A delivery already queued by the previous subscription can outlive its
+    // unsubscribe. Bind callbacks to an attachment, not just the runtime: the
+    // same runtime may be detached and attached again.
+    const attachment = ++this.cacheAttachmentSequence;
     this.cacheFilenameDraft = undefined;
+    // Retire the previous attachment before calling external teardown code.
+    // A replacement may use the same group IDs, or deliver its first state later.
+    if (attachment > 1) {
+      this.clearBufferTailTimer();
+      this.bufferTailEnabled = false;
+      this.bufferTailBinding = '';
+      this.releaseAutoAdvanceGuard();
+      this.autoAdvanceBindingRetired = false;
+      this.cacheSnapshot = defaultCacheSnapshot();
+      this.renderCacheSnapshot();
+    }
     this.unsubscribeCache?.();
     if (this.cacheCapture) this.cacheCapture.setUiRequestHandler(undefined);
     this.cacheCapture = runtime;
     this.unsubscribeCache = undefined;
     if (!runtime) {
-      this.cacheSnapshot = defaultCacheSnapshot();
-      this.renderCacheSnapshot();
+      if (attachment === 1) this.renderCacheSnapshot();
       return;
     }
     runtime.setUiRequestHandler((request) => {
+      if (this.destroyed || attachment !== this.cacheAttachmentSequence) return;
       // Retiring the old capture emits a launcher request before the Agent's
       // navigation reset. It must not collapse an explicitly retained panel.
       if (
@@ -1595,8 +1957,10 @@ export class FloatingPlaybackController {
       if (request === 'hidden') this.setMode('hidden');
     });
     this.unsubscribeCache = runtime.subscribe((snapshot) => {
+      if (this.destroyed || attachment !== this.cacheAttachmentSequence) return;
       this.cacheSnapshot = snapshot;
       this.renderCacheSnapshot();
+      if (snapshot.status !== 'idle') this.resumeHiddenResourceRead();
       this.syncAutoAdvanceGuard();
       this.syncBufferTailLoop();
       if (
@@ -1611,6 +1975,7 @@ export class FloatingPlaybackController {
   }
 
   update(elements: readonly MediaElementInfo[]): void {
+    if (this.destroyed) return;
     this.ensureMounted();
     this.mediaElements = elements;
     const routeKey = siteMediaRouteKey(this.doc.URL);
@@ -1646,7 +2011,9 @@ export class FloatingPlaybackController {
       this.setPlaybackError();
     }
     const targetList = this.shadowRoot.querySelector<HTMLElement>('[data-role="target-list"]');
-    const signature = elements.map((element) => `${element.elementId}:${element.title}`).join('|');
+    const signature = elements.map(({ elementId, kind, title }) =>
+      `${elementId.length}:${elementId}:${kind}:${title.length}:${title}`,
+    ).join('|');
     if (targetList && signature !== this.elementSignature) {
       this.elementSignature = signature;
       targetList.replaceChildren();
@@ -1676,7 +2043,8 @@ export class FloatingPlaybackController {
     for (const option of this.shadowRoot.querySelectorAll<HTMLElement>(
       '[data-action="select-target"]',
     )) {
-      option.setAttribute(
+      setAttributeIfChanged(
+        option,
         'aria-selected',
         String(option.dataset.elementId === this.selectedElementId),
       );
@@ -1699,6 +2067,16 @@ export class FloatingPlaybackController {
       this.selectedMediaSignature = selectedSignature;
       this.onSelectedMediaChange?.(active);
     }
+    // Selection can synchronously advance the media generation and retire its
+    // unread notification. Resume only if this update still owns the player.
+    if (
+      this.resourceRefreshQueued === 'hidden' &&
+      this.mediaElements === elements &&
+      (!elements.some((element) => element.kind === 'video') ||
+        elements.some((element) => !element.paused))
+    ) {
+      this.resumeHiddenResourceRead();
+    }
     setText(
       this.shadowRoot.querySelector('[data-role="target-label"]'),
       active?.title || (this.navigationPanelIntent?.active() ? uiText('E1077') : uiText('E1075')),
@@ -1707,25 +2085,28 @@ export class FloatingPlaybackController {
       '[data-action="toggle-target-list"]',
     );
     if (trigger) {
-      trigger.disabled = elements.length === 0;
-      trigger.title = active?.title || uiText('E1075');
-      trigger.setAttribute('aria-label', active?.title || uiText('E1075'));
+      if (trigger.disabled !== !active) trigger.disabled = !active;
+      const title = active?.title || uiText('E1075');
+      setAttributeIfChanged(trigger, 'title', title);
+      setAttributeIfChanged(trigger, 'aria-label', title);
     }
     const disabled = !active;
     for (const button of this.shadowRoot.querySelectorAll<HTMLButtonElement>(
       'button[data-media-action]',
     )) {
-      button.disabled = disabled;
+      if (button.disabled !== disabled) button.disabled = disabled;
     }
     const currentRate = active?.playbackRate ?? this.settings.defaultRate;
     const shownRate = this.rateDraft ?? currentRate;
     setText(this.shadowRoot.querySelector('[data-role="current-rate"]'), formatRate(shownRate));
     const slider = this.shadowRoot.querySelector<HTMLInputElement>('[data-role="rate-slider"]');
     if (slider) {
-      if (this.ratePointerId == null && !this.ratePending)
-        slider.value = String(Math.max(0.1, shownRate));
-      slider.disabled = disabled;
-      slider.setAttribute('aria-valuetext', formatRate(shownRate));
+      if (this.ratePointerId == null && !this.ratePending) {
+        const value = String(Math.max(0.1, shownRate));
+        if (slider.value !== value) slider.value = value;
+      }
+      if (slider.disabled !== disabled) slider.disabled = disabled;
+      setAttributeIfChanged(slider, 'aria-valuetext', formatRate(shownRate));
     }
     const playing = active?.paused === false && !active.ended;
     const playButton = this.shadowRoot.querySelector<HTMLButtonElement>(
@@ -1735,13 +2116,12 @@ export class FloatingPlaybackController {
     if (playIcon && playIcon.dataset.state !== (playing ? 'playing' : 'paused')) {
       playIcon.dataset.state = playing ? 'playing' : 'paused';
     }
-    playButton?.setAttribute('aria-label', playing ? uiText('E1078') : uiText('E1079'));
-    this.shadowRoot
-      .querySelector('[data-media-action="pip"]')
-      ?.setAttribute(
-        'aria-label',
-        this.doc.pictureInPictureElement ? uiText('E1080') : uiText('E1081'),
-      );
+    setAttributeIfChanged(playButton, 'aria-label', playing ? uiText('E1078') : uiText('E1079'));
+    setAttributeIfChanged(
+      this.shadowRoot.querySelector('[data-media-action="pip"]'),
+      'aria-label',
+      this.doc.pictureInPictureElement ? uiText('E1080') : uiText('E1081'),
+    );
     if (
       this.tooltipButton &&
       !this.shadowRoot.querySelector<HTMLElement>('.transport-tooltip')?.hidden
@@ -1751,9 +2131,11 @@ export class FloatingPlaybackController {
       this.shadowRoot.querySelector('[data-role="mute-label"]'),
       active?.muted ? uiText('E1082') : uiText('E1083'),
     );
-    this.shadowRoot
-      .querySelector('[data-media-action="mute"]')
-      ?.setAttribute('aria-pressed', String(active?.muted === true));
+    setAttributeIfChanged(
+      this.shadowRoot.querySelector('[data-media-action="mute"]'),
+      'aria-pressed',
+      String(active?.muted === true),
+    );
     if (this.mode === 'playback')
       setText(
         this.shadowRoot.querySelector('[data-role="panel-status"]'),
@@ -1763,7 +2145,7 @@ export class FloatingPlaybackController {
     const activePoster =
       active?.kind === 'video' ? mediaArtworkDisplayUrl(active.poster, this.doc.URL) : undefined;
     const activeTitleKey = active ? mediaArtworkTitleKey(active.title, this.doc.URL) : '';
-    if (active && activePoster && activeTitleKey && !this.failedPosterUrls.has(activePoster)) {
+    if (active && activePoster && activeTitleKey) {
       // `update` is the point at which the media Agent confirms a player for
       // this route generation. A render after an SPA reset cannot adopt a
       // retained old <video> merely because it is still present in the DOM.
@@ -1851,75 +2233,133 @@ export class FloatingPlaybackController {
   }
 
   destroy(): void {
-    this.unsubscribeLanguage?.();
-    this.settingsFrame?.dispose();
+    if (this.destroyed) return;
+    this.destroyed = true;
+    // A retained disposed controller must not keep every failed image body URL.
+    this.posterAdmission.clear();
+    this.metadataArtwork = undefined;
+    this.posterBinding = undefined;
+    this.mediaElements = [];
+    this.previewRenderKeys = new WeakMap();
+    this.previewImages = new WeakMap();
+    // A failing dependency must not strand independent listeners, timers or
+    // the host. Preserve failures, but report them only after every release.
+    const errors: unknown[] = [];
+    const release = (dispose: () => void) => {
+      try {
+        dispose();
+      } catch (error) {
+        errors.push(error);
+      }
+    };
+    release(() => {
+      for (const image of this.shadowRoot.querySelectorAll('.merge-summary-poster, .dock-product-poster'))
+        image.remove();
+    });
+    if (this.deferredFocusTimer != null)
+      release(() => this.view.clearTimeout(this.deferredFocusTimer));
+    this.deferredFocusTimer = undefined;
+    this.resourceDownloadRequest = undefined;
+    this.resourceDownloadingProductId = undefined;
+    this.mergeReturnSequence += 1;
+    this.mergeOperationSequence += 1;
+    this.activeResourceRequestSequence = undefined;
+    this.resourceRequestPending = false;
+    this.resourceRefreshQueued = undefined;
+    this.queuedResourceInvalidation = undefined;
+    this.queuedHistoryManifest = undefined;
+    this.bufferTailRequest = undefined;
+    const unsubscribeLanguage = this.unsubscribeLanguage;
+    this.unsubscribeLanguage = undefined;
+    release(() => unsubscribeLanguage?.());
+    const settingsFrame = this.settingsFrame;
     this.settingsFrame = undefined;
+    release(() => settingsFrame?.dispose());
     const locationLayer = this.shadowRoot.querySelector<HTMLElement>(
       '[data-role="merge-path-picker"]',
     );
-    if (locationLayer) disposeMediaLocationLayout(locationLayer);
+    if (locationLayer) release(() => disposeMediaLocationLayout(locationLayer));
     const youtubeContent = this.shadowRoot.querySelector<HTMLElement>('[data-youtube-status]');
-    if (youtubeContent) disposeYouTubeInspection(youtubeContent);
-    if (this.navigationPanelTimer != null) this.view.clearTimeout(this.navigationPanelTimer);
-    this.mergeReturnSequence += 1;
-    this.disposeStaticSelection();
-    for (const animation of this.transportFeedback.values()) animation.cancel();
+    if (youtubeContent) release(() => disposeYouTubeInspection(youtubeContent));
+    if (this.navigationPanelTimer != null)
+      release(() => this.view.clearTimeout(this.navigationPanelTimer));
+    this.navigationPanelTimer = undefined;
+    release(() => this.disposeStaticSelection());
+    for (const animation of this.transportFeedback.values()) release(() => animation.cancel());
     this.transportFeedback.clear();
-    this.disclosureAnimator.finish();
-    this.mergeOperationSequence += 1;
+    release(() => this.disclosureAnimator.finish());
     this.mergeActionPending = false;
     this.mergePendingAction = undefined;
-    this.cancelTransport();
-    this.cancelRateDraft();
-    this.hideTooltip();
-    this.clearLauncherPreviewTimer();
-    if (this.launcherTaskTimer != null) this.view.clearTimeout(this.launcherTaskTimer);
-    this.clearBufferTailTimer();
-    this.cancelResourceRetry();
+    release(() => this.cancelTransport());
+    release(() => this.cancelRateDraft());
+    release(() => this.hideTooltip());
+    release(() => this.clearLauncherPreviewTimer());
+    if (this.launcherTaskTimer != null)
+      release(() => this.view.clearTimeout(this.launcherTaskTimer));
+    this.launcherTaskTimer = undefined;
+    release(() => this.clearBufferTailTimer());
+    release(() => this.cancelResourceRetry());
     this.resourceProductRenderPending = false;
     if (this.pendingResourceRenderTimer != null) {
-      this.view.clearTimeout(this.pendingResourceRenderTimer);
+      release(() => this.view.clearTimeout(this.pendingResourceRenderTimer));
       this.pendingResourceRenderTimer = undefined;
     }
-    this.activeResourceRequestSequence = undefined;
-    this.resourceRequestPending = false;
-    this.resourceForceRefreshQueued = false;
-    this.releaseAutoAdvanceGuard();
-    this.setMergePathPickerVisible(false);
-    this.closeProductMenus();
-    this.clearLayoutTimer();
-    this.panelResizeObserver?.disconnect();
-    this.unsubscribeCache?.();
-    this.cacheCapture?.setUiRequestHandler(undefined);
-    this.colorScheme.removeEventListener('change', this.handleColorSchemeChange);
-    this.view.removeEventListener('resize', this.handleResize);
-    this.shadowRoot.removeEventListener('click', this.handleClick);
-    this.shadowRoot.removeEventListener('change', this.handleChange);
-    this.shadowRoot.removeEventListener('input', this.handleRateInput);
-    this.shadowRoot.removeEventListener('pointerdown', this.handlePointerDown);
-    this.shadowRoot.removeEventListener('pointermove', this.handlePointerMove);
-    this.shadowRoot.removeEventListener('pointerup', this.handlePointerUp);
-    this.shadowRoot.removeEventListener('pointercancel', this.handlePointerCancel);
-    this.shadowRoot.removeEventListener('lostpointercapture', this.handlePointerCancel);
-    this.shadowRoot.removeEventListener('dragstart', this.handleNativeDragStart);
-    this.shadowRoot.removeEventListener('contextmenu', this.handleTransportContextMenu);
-    this.shadowRoot.removeEventListener('pointerover', this.handleTooltipOver);
-    this.shadowRoot.removeEventListener('pointerout', this.handleTooltipOut);
-    this.shadowRoot.removeEventListener('focusin', this.handleTooltipFocus);
-    this.shadowRoot.removeEventListener('focusout', this.handleTooltipOut);
-    this.view.removeEventListener('blur', this.handleInteractionBlur);
-    this.view.removeEventListener('pointerup', this.handlePointerUp);
-    this.doc.removeEventListener('visibilitychange', this.handleVisibilityChange);
-    this.shadowRoot.removeEventListener('pointerover', this.handleLauncherPointerOver);
-    this.shadowRoot.removeEventListener('pointerout', this.handleLauncherPointerOut);
-    this.shadowRoot.removeEventListener('focusin', this.handleLauncherFocusIn);
-    this.shadowRoot.removeEventListener('focusout', this.handleLauncherFocusOut);
-    this.shadowRoot.removeEventListener('keydown', this.handleKeyDown);
-    this.shadowRoot.removeEventListener('scroll', this.handleDockScroll, true);
-    this.doc.removeEventListener('pointerdown', this.handleDocumentPointerDown, true);
-    this.host.remove();
-    this.visualViewport?.removeEventListener('resize', this.handleResize);
-    this.visualViewport?.removeEventListener('scroll', this.handleResize);
+    const guard = this.autoAdvanceGuard;
+    this.autoAdvanceGuard = undefined;
+    this.suspendedTransportGuard = undefined;
+    release(() => guard?.release());
+    // The location layout was disposed above. Rendering its hidden state here
+    // would install a new observer/listener pair on the soon-detached layer.
+    this.mergePathPickerOpen = false;
+    this.mergePathPickerError = undefined;
+    release(() => this.closeProductMenus());
+    release(() => this.clearLayoutTimer());
+    const observer = this.panelResizeObserver;
+    this.panelResizeObserver = undefined;
+    release(() => observer?.disconnect());
+    const unsubscribeCache = this.unsubscribeCache;
+    this.unsubscribeCache = undefined;
+    release(() => unsubscribeCache?.());
+    release(() => this.cacheCapture?.setUiRequestHandler(undefined));
+    release(() => this.colorScheme.removeEventListener('change', this.handleColorSchemeChange));
+    release(() => this.view.removeEventListener('resize', this.handleResize));
+    release(() => this.shadowRoot.removeEventListener('click', this.handleClick));
+    release(() => this.shadowRoot.removeEventListener('change', this.handleChange));
+    release(() => this.shadowRoot.removeEventListener('input', this.handleRateInput));
+    release(() => this.shadowRoot.removeEventListener('pointerdown', this.handlePointerDown));
+    release(() => this.shadowRoot.removeEventListener('pointermove', this.handlePointerMove));
+    release(() => this.shadowRoot.removeEventListener('pointerup', this.handlePointerUp));
+    release(() => this.shadowRoot.removeEventListener('pointercancel', this.handlePointerCancel));
+    release(() =>
+      this.shadowRoot.removeEventListener('lostpointercapture', this.handlePointerCancel),
+    );
+    release(() => this.shadowRoot.removeEventListener('dragstart', this.handleNativeDragStart));
+    release(() =>
+      this.shadowRoot.removeEventListener('contextmenu', this.handleTransportContextMenu),
+    );
+    release(() => this.shadowRoot.removeEventListener('pointerover', this.handleTooltipOver));
+    release(() => this.shadowRoot.removeEventListener('pointerout', this.handleTooltipOut));
+    release(() => this.shadowRoot.removeEventListener('focusin', this.handleTooltipFocus));
+    release(() => this.shadowRoot.removeEventListener('focusout', this.handleTooltipOut));
+    release(() => this.view.removeEventListener('blur', this.handleInteractionBlur));
+    release(() => this.view.removeEventListener('pointerup', this.handlePointerUp));
+    release(() => this.doc.removeEventListener('visibilitychange', this.handleVisibilityChange));
+    release(() =>
+      this.shadowRoot.removeEventListener('pointerover', this.handleLauncherPointerOver),
+    );
+    release(() => this.shadowRoot.removeEventListener('pointerout', this.handleLauncherPointerOut));
+    release(() => this.shadowRoot.removeEventListener('focusin', this.handleLauncherFocusIn));
+    release(() => this.shadowRoot.removeEventListener('focusout', this.handleLauncherFocusOut));
+    release(() => this.shadowRoot.removeEventListener('keydown', this.handleKeyDown));
+    release(() => this.shadowRoot.removeEventListener('scroll', this.handleDockScroll, true));
+    release(() =>
+      this.doc.removeEventListener('pointerdown', this.handleDocumentPointerDown, true),
+    );
+    release(() => this.host.remove());
+    release(() => this.visualViewport?.removeEventListener('resize', this.handleResize));
+    release(() => this.visualViewport?.removeEventListener('scroll', this.handleResize));
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, 'Floating controller cleanup failed');
   }
 
   private render(): void {
@@ -2035,6 +2475,7 @@ export class FloatingPlaybackController {
       <div class="view merge-view" id="foxfetch-merge-panel" role="region" aria-label="合并下载任务" data-i18n-aria-label="E1126" aria-hidden="true">
         ${mediaTaskSummaryMarkup}
         ${mediaTaskProgressMarkup}
+        <p class="merge-save-prompt" data-role="merge-save-prompt" aria-live="polite" hidden></p>
         <p class="merge-status" data-role="merge-status" aria-live="assertive" hidden></p>
         ${mediaTaskDetailsMarkup}
         ${mediaTaskLocationMarkup}
@@ -2050,7 +2491,7 @@ export class FloatingPlaybackController {
       <div class="confirm-layer" data-role="close-confirm" role="dialog" aria-modal="true" aria-labelledby="foxfetch-close-title" hidden>
         <div class="confirm-dialog">
           <strong id="foxfetch-close-title"><span data-i18n="E1131">关闭 FoxFetch 媒体控制器？</span></strong>
-          <p><span data-i18n="E1132">关闭后，可按 Alt+Shift+M；也可点击浏览器工具栏的 FoxFetch，再点“倍速”重新打开。进入新视频路由时也会恢复。</span></p>
+          <p><span data-i18n="E1132">关闭后，可按 Alt+Shift+M；也可点击浏览器工具栏的 FoxFetch，再点“控制器”重新打开。进入新视频路由时也会恢复。</span></p>
           <div class="confirm-actions">
             <button class="cache-button" type="button" data-action="cancel-hide"><span data-i18n="E0101">取消</span></button>
             <button class="cache-button primary" type="button" data-action="confirm-hide"><span data-i18n="E1133">确认关闭</span></button>
@@ -2112,7 +2553,7 @@ export class FloatingPlaybackController {
       this.applyPanelPosition();
       return;
     }
-    this.host.dataset.mode = this.mode;
+    setAttributeIfChanged(this.host, 'data-mode', this.mode);
     this.host.hidden = this.mode === 'hidden' || this.mode === 'suppressed';
     if (this.mode !== 'playback') {
       this.cancelTransport();
@@ -2144,11 +2585,14 @@ export class FloatingPlaybackController {
               (this.resourceSnapshot.status === 'loading'
                 ? uiText('E1136')
                 : this.resourceSnapshot.status === 'error'
-                  ? uiText(isSessionQuotaError(this.resourceSnapshot.error) ? 'E_STORAGE_FULL' : 'E1137')
+                  ? uiText(
+                      isSessionQuotaError(this.resourceSnapshot.error) ? 'E_STORAGE_FULL' : 'E1137',
+                    )
                   : uiText('E1102')))
             : this.playbackStatusLabel(),
     );
     this.syncViewTabs();
+    if (this.mode === 'resources') this.resumeHiddenResourceRead();
   }
 
   private playbackStatusLabel(): string {
@@ -2161,192 +2605,206 @@ export class FloatingPlaybackController {
   }
 
   private renderLauncherStatus(): void {
-    let state: 'idle' | 'loading' | 'ready' | 'capturing' | 'paused' | 'error' = 'idle';
-    let label = uiText('E1085');
-    const cacheStatus = this.cacheSnapshot.status;
-    const cacheRatio = this.cacheSnapshot.progressRatio;
-    const now = Date.now();
-    const merge = this.mergeDockView;
-    const mergeTerminal = merge && ['completed', 'failed', 'cancelled'].includes(merge.state);
-    const terminalKey = mergeTerminal
-      ? `${this.mergeViewIdentity(merge)}:${merge.state}`
-      : undefined;
-    if (terminalKey !== this.mergeTerminalKey) {
-      this.mergeTerminalKey = terminalKey;
-      this.mergeTerminalAt = now;
-    }
-    const mergeRecent = !mergeTerminal || now < this.mergeTerminalAt + 12_000;
-    const taskStatus =
-      merge && merge.state !== 'ready' && mergeRecent
-        ? {
-            get preparing() {
-              return uiText('E1141');
-            },
-            get permission_required() {
-              return uiText('E1142');
-            },
-            running:
-              (
-                {
-                  get fetching() {
-                    return uiText('E0502');
-                  },
-                  get muxing() {
-                    return uiText('E1143');
-                  },
-                  get verifying() {
-                    return uiText('E1144');
-                  },
-                  get saving() {
-                    return uiText('E1145');
-                  },
-                  get paused() {
-                    return uiText('E1138');
-                  },
-                } as Record<string, string>
-              )[merge.phase ?? ''] ?? uiText('E1146'),
-            get cancelling() {
-              return uiText('E1147');
-            },
-            get cancelled() {
-              return uiText('E1148');
-            },
-            get completed() {
-              return uiText('E0176');
-            },
-            get failed() {
-              return uiText('E1149');
-            },
-          }[merge.state]
+    const resourceActivityTicket = this.resourceActivity.begin('render');
+    try {
+      let state: 'idle' | 'loading' | 'ready' | 'capturing' | 'paused' | 'error' = 'idle';
+      let label = uiText('E1085');
+      const cacheStatus = this.cacheSnapshot.status;
+      const cacheRatio = this.cacheSnapshot.progressRatio;
+      const now = Date.now();
+      const merge = this.mergeDockView;
+      const mergeTerminal = merge && ['completed', 'failed', 'cancelled'].includes(merge.state);
+      const terminalKey = mergeTerminal
+        ? `${this.mergeViewIdentity(merge)}:${merge.state}`
         : undefined;
-    const direct = this.downloadActivity;
-    const directActive = direct?.state === 'preparing' || direct?.state === 'downloading';
-    const directTerminal = direct && ['completed', 'failed', 'cancelled'].includes(direct.state);
-    const directRecent = directTerminal && now < direct.updatedAt + 12_000;
-    const showDirect =
-      direct &&
-      (directActive || directRecent) &&
-      (!taskStatus ||
-        (mergeTerminal && (directActive || direct.updatedAt >= this.mergeTerminalAt)));
-    if (this.launcherTaskTimer != null) this.view.clearTimeout(this.launcherTaskTimer);
-    this.launcherTaskTimer = undefined;
-    const expiries = [
-      mergeTerminal ? this.mergeTerminalAt + 12_000 : 0,
-      directTerminal ? direct.updatedAt + 12_000 : 0,
-    ].filter((expires) => expires > now);
-    if (expiries.length)
-      this.launcherTaskTimer = this.view.setTimeout(
-        () => {
-          this.launcherTaskTimer = undefined;
-          this.renderLauncherStatus();
-        },
-        Math.min(...expiries) - now + 1,
-      );
-
-    const regularDownloadFailed =
-      this.resourceSnapshot.status === 'error' && this.resourceSnapshot.products.length === 0;
-    // Background cache failures are not regular-download failures. Cache fallback
-    // notifications belong here only after the regular resolver explicitly fails.
-    if (showDirect) {
-      state =
-        direct.state === 'failed'
-          ? 'error'
-          : direct.state === 'completed'
-            ? 'ready'
-            : direct.state === 'cancelled'
-              ? 'paused'
-              : 'loading';
-      label = {
-        get idle() {
-          return uiText('E1085');
-        },
-        get preparing() {
-          return uiText('E0103');
-        },
-        get downloading() {
-          return uiText('E0502');
-        },
-        get completed() {
-          return uiText('E1150');
-        },
-        get failed() {
-          return uiText('E1149');
-        },
-        get cancelled() {
-          return uiText('E1148');
-        },
-      }[direct.state];
-      if (direct.state === 'downloading' && direct.activeCount > 1)
-        label += uiText('E1151', { p1: direct.activeCount });
-    } else if (merge && taskStatus) {
-      state =
-        merge.state === 'failed'
-          ? 'error'
-          : merge.state === 'completed'
-            ? 'ready'
-            : merge.state === 'cancelled' ||
-                merge.state === 'permission_required' ||
-                merge.phase === 'paused'
-              ? 'paused'
-              : 'loading';
-      label = taskStatus;
-      if (merge.state === 'running' && merge.progress != null && Number.isFinite(merge.progress)) {
-        label += ` ${Math.round(clamp(merge.progress, 0, 1) * 100)}%`;
+      if (terminalKey !== this.mergeTerminalKey) {
+        this.mergeTerminalKey = terminalKey;
+        this.mergeTerminalAt = now;
       }
-    } else if (regularDownloadFailed && cacheStatus !== 'idle') {
-      if (cacheStatus === 'starting') {
-        state = 'loading';
-        label = uiText('E1152');
-      } else if (cacheStatus === 'capturing') {
-        state = 'capturing';
-        label =
-          cacheRatio == null
-            ? uiText('E1153')
-            : uiText('E1154', { p1: Math.round(clamp(cacheRatio, 0, 1) * 100) });
-      } else if (cacheStatus === 'paused') {
-        state = 'paused';
-        label = uiText('E1155');
-      } else if (cacheStatus === 'ready') {
-        state = 'ready';
-        label = uiText('E1156');
-      } else if (cacheStatus === 'downloading') {
-        state = 'loading';
-        label = uiText('E1157');
-      } else {
+      const mergeRecent = !mergeTerminal || now < this.mergeTerminalAt + 12_000;
+      const taskStatus =
+        merge && merge.state !== 'ready' && mergeRecent
+          ? {
+              get preparing() {
+                return uiText('E1141');
+              },
+              get permission_required() {
+                return uiText('E1142');
+              },
+              running:
+                (
+                  {
+                    get fetching() {
+                      return uiText('E0502');
+                    },
+                    get muxing() {
+                      return mergeMuxPhaseLabel(merge);
+                    },
+                    get verifying() {
+                      return uiText('E1144');
+                    },
+                    get saving() {
+                      return uiText('E1145');
+                    },
+                    get paused() {
+                      return uiText('E1138');
+                    },
+                  } as Record<string, string>
+                )[merge.phase ?? ''] ?? uiText('E1146'),
+              get cancelling() {
+                return uiText('E1147');
+              },
+              get cancelled() {
+                return uiText('E1148');
+              },
+              get completed() {
+                return uiText('E0176');
+              },
+              get failed() {
+                return uiText('E1149');
+              },
+            }[merge.state]
+          : undefined;
+      const direct = this.downloadActivity;
+      const directActive = direct?.state === 'preparing' || direct?.state === 'downloading';
+      const directTerminal = direct && ['completed', 'failed', 'cancelled'].includes(direct.state);
+      const directRecent = directTerminal && now < direct.updatedAt + 12_000;
+      const showDirect =
+        direct &&
+        (directActive || directRecent) &&
+        (!taskStatus ||
+          (mergeTerminal && (directActive || direct.updatedAt >= this.mergeTerminalAt)));
+      if (this.launcherTaskTimer != null) this.view.clearTimeout(this.launcherTaskTimer);
+      this.launcherTaskTimer = undefined;
+      const expiries = [
+        mergeTerminal ? this.mergeTerminalAt + 12_000 : 0,
+        directTerminal ? direct.updatedAt + 12_000 : 0,
+      ].filter((expires) => expires > now);
+      if (expiries.length)
+        this.launcherTaskTimer = this.view.setTimeout(
+          () => {
+            const resourceActivityTicket = this.resourceActivity.begin('dispatch');
+            try {
+              this.launcherTaskTimer = undefined;
+              this.renderLauncherStatus();
+            } finally {
+              this.resourceActivity.end(resourceActivityTicket);
+            }
+          },
+          Math.min(...expiries) - now + 1,
+        );
+
+      const regularDownloadFailed =
+        this.resourceSnapshot.status === 'error' && this.resourceSnapshot.products.length === 0;
+      // Background cache failures are not regular-download failures. Cache fallback
+      // notifications belong here only after the regular resolver explicitly fails.
+      if (showDirect) {
+        state =
+          direct.state === 'failed'
+            ? 'error'
+            : direct.state === 'completed'
+              ? 'ready'
+              : direct.state === 'cancelled'
+                ? 'paused'
+                : 'loading';
+        label = {
+          get idle() {
+            return uiText('E1085');
+          },
+          get preparing() {
+            return uiText('E0103');
+          },
+          get downloading() {
+            return uiText('E0502');
+          },
+          get completed() {
+            return uiText('E1150');
+          },
+          get failed() {
+            return uiText('E1149');
+          },
+          get cancelled() {
+            return uiText('E1148');
+          },
+        }[direct.state];
+        if (direct.state === 'downloading' && direct.activeCount > 1)
+          label += uiText('E1151', { p1: direct.activeCount });
+      } else if (merge && taskStatus) {
+        state =
+          merge.state === 'failed'
+            ? 'error'
+            : merge.state === 'completed'
+              ? 'ready'
+              : merge.state === 'cancelled' ||
+                  merge.state === 'permission_required' ||
+                  merge.phase === 'paused'
+                ? 'paused'
+                : 'loading';
+        label = taskStatus;
+        if (
+          merge.state === 'running' &&
+          merge.progress != null &&
+          Number.isFinite(merge.progress)
+        ) {
+          label += ` ${Math.round(clamp(merge.progress, 0, 1) * 100)}%`;
+        }
+      } else if (regularDownloadFailed && cacheStatus !== 'idle') {
+        if (cacheStatus === 'starting') {
+          state = 'loading';
+          label = uiText('E1152');
+        } else if (cacheStatus === 'capturing') {
+          state = 'capturing';
+          label =
+            cacheRatio == null
+              ? uiText('E1153')
+              : uiText('E1154', { p1: Math.round(clamp(cacheRatio, 0, 1) * 100) });
+        } else if (cacheStatus === 'paused') {
+          state = 'paused';
+          label = uiText('E1155');
+        } else if (cacheStatus === 'ready') {
+          state = 'ready';
+          label = uiText('E1156');
+        } else if (cacheStatus === 'downloading') {
+          state = 'loading';
+          label = uiText('E1157');
+        } else {
+          state = 'error';
+          label = cacheStatus === 'blocked_drm' ? uiText('E1158') : uiText('E1159');
+        }
+      } else if (regularDownloadFailed) {
         state = 'error';
-        label = cacheStatus === 'blocked_drm' ? uiText('E1158') : uiText('E1159');
+        label = uiText('E1160');
+      } else if (this.resourceActionError) {
+        state = 'error';
+        label = uiText('E1161');
+      } else if (this.resourceRequestPending || this.resourceSnapshot.status === 'loading') {
+        state = 'loading';
+        label = uiText('E1162');
+      } else if (
+        this.resourceSnapshot.products.length > 0 ||
+        this.mediaElements.some((element) => element.kind === 'video')
+      ) {
+        state = 'ready';
+        label = uiText('E1163');
+      } else if (this.mediaElements.length > 0) {
+        state = 'ready';
+        label = uiText('E1164');
       }
-    } else if (regularDownloadFailed) {
-      state = 'error';
-      label = uiText('E1160');
-    } else if (this.resourceActionError) {
-      state = 'error';
-      label = uiText('E1161');
-    } else if (this.resourceRequestPending || this.resourceSnapshot.status === 'loading') {
-      state = 'loading';
-      label = uiText('E1162');
-    } else if (
-      this.resourceSnapshot.products.length > 0 ||
-      this.mediaElements.some((element) => element.kind === 'video')
-    ) {
-      state = 'ready';
-      label = uiText('E1163');
-    } else if (this.mediaElements.length > 0) {
-      state = 'ready';
-      label = uiText('E1164');
-    }
 
-    this.host.dataset.launcherStatus = state;
-    setText(this.shadowRoot.querySelector('[data-role="launcher-status"]'), label);
-    const launcher = this.shadowRoot.querySelector<HTMLElement>('.launcher');
-    if (!launcher) return;
-    const cacheDetail =
-      regularDownloadFailed && cacheStatus === 'capturing' && this.cacheSnapshot.capturedBytes > 0
-        ? uiText('E1165', { p1: formatMseCacheBytes(this.cacheSnapshot.capturedBytes) })
-        : '';
-    const accessibleLabel = uiText('E1166', { p1: APP_NAME, p2: label, p3: cacheDetail });
-    launcher.setAttribute('aria-label', accessibleLabel);
-    launcher.title = label;
+      setAttributeIfChanged(this.host, 'data-launcher-status', state);
+      setText(this.shadowRoot.querySelector('[data-role="launcher-status"]'), label);
+      const launcher = this.shadowRoot.querySelector<HTMLElement>('.launcher');
+      if (!launcher) return;
+      const cacheDetail =
+        regularDownloadFailed && cacheStatus === 'capturing' && this.cacheSnapshot.capturedBytes > 0
+          ? uiText('E1165', { p1: formatMseCacheBytes(this.cacheSnapshot.capturedBytes) })
+          : '';
+      const accessibleLabel = uiText('E1166', { p1: APP_NAME, p2: label, p3: cacheDetail });
+      setAttributeIfChanged(launcher, 'aria-label', accessibleLabel);
+      setAttributeIfChanged(launcher, 'title', label);
+    } finally {
+      this.resourceActivity.end(resourceActivityTicket);
+    }
   }
 
   private clearLauncherPreviewTimer(): void {
@@ -2392,18 +2850,18 @@ export class FloatingPlaybackController {
     const regularPanel = this.shadowRoot.querySelector<HTMLElement>('#foxfetch-regular-panel');
     const cachePanel = this.shadowRoot.querySelector<HTMLElement>('#foxfetch-cache-panel');
     const mergePanel = this.shadowRoot.querySelector<HTMLElement>('#foxfetch-merge-panel');
-    playbackPanel?.setAttribute('aria-hidden', String(!playbackSelected));
-    resourcesPanel?.setAttribute('aria-hidden', String(!resourcesPanelVisible));
-    regularPanel?.setAttribute('aria-hidden', String(this.mode !== 'resources'));
-    cachePanel?.setAttribute('aria-hidden', String(this.mode !== 'cache'));
-    mergePanel?.setAttribute('aria-hidden', String(this.mode !== 'merge'));
+    setAttributeIfChanged(playbackPanel, 'aria-hidden', String(!playbackSelected));
+    setAttributeIfChanged(resourcesPanel, 'aria-hidden', String(!resourcesPanelVisible));
+    setAttributeIfChanged(regularPanel, 'aria-hidden', String(this.mode !== 'resources'));
+    setAttributeIfChanged(cachePanel, 'aria-hidden', String(this.mode !== 'cache'));
+    setAttributeIfChanged(mergePanel, 'aria-hidden', String(this.mode !== 'merge'));
   }
 
   private syncTab(selector: string, selected: boolean, fallbackFocusable = false): void {
     const tab = this.shadowRoot.querySelector<HTMLButtonElement>(selector);
     if (!tab) return;
-    tab.setAttribute('aria-selected', String(selected));
-    tab.tabIndex = selected || fallbackFocusable ? 0 : -1;
+    setAttributeIfChanged(tab, 'aria-selected', String(selected));
+    setAttributeIfChanged(tab, 'tabindex', selected || fallbackFocusable ? '0' : '-1');
   }
 
   private cancelResourceRetry(): void {
@@ -2419,94 +2877,150 @@ export class FloatingPlaybackController {
     const navigationEpoch = this.resourceNavigationEpoch;
     const mediaEpoch = this.resourceMediaEpoch;
     this.resourceRetryTimer = this.view.setTimeout(() => {
-      this.resourceRetryTimer = undefined;
-      if (
-        pageIdentity !== this.resourcePageIdentity ||
-        navigationEpoch !== this.resourceNavigationEpoch ||
-        mediaEpoch !== this.resourceMediaEpoch
-      ) {
-        return;
+      const resourceActivityTicket = this.resourceActivity.begin('dispatch');
+      try {
+        this.resourceRetryTimer = undefined;
+        if (
+          pageIdentity !== this.resourcePageIdentity ||
+          navigationEpoch !== this.resourceNavigationEpoch ||
+          mediaEpoch !== this.resourceMediaEpoch
+        ) {
+          return;
+        }
+        void this.requestResourceSnapshot(true, attempt + 1);
+      } finally {
+        this.resourceActivity.end(resourceActivityTicket);
       }
-      void this.requestResourceSnapshot(true, attempt + 1);
     }, delay);
   }
 
-  private async requestResourceSnapshot(force = false, retryAttempt = 0): Promise<void> {
-    if (this.resourceRequestPending) {
-      if (force) this.resourceForceRefreshQueued = true;
-      return;
-    }
-    if (!this.onResourceViewRequest) {
-      this.resourceSnapshot = {
-        status: 'error',
-        products: this.resourceSnapshot.products,
-        get error() {
-          return uiText('E1167');
-        },
-      };
-      this.renderResourceSnapshot();
-      return;
-    }
-
-    if (retryAttempt === 0) this.cancelResourceRetry();
-    const requestSequence = ++this.resourceRequestSequence;
-    const requestMutationSequence = this.resourceSnapshotMutationSequence;
-    const requestPageIdentity = this.resourcePageIdentity;
-    const requestNavigationEpoch = this.resourceNavigationEpoch;
-    const requestMediaEpoch = this.resourceMediaEpoch;
-    this.activeResourceRequestSequence = requestSequence;
-    this.resourceRequestPending = true;
-    this.resourceActionError = undefined;
-    this.resourceSnapshot = {
-      status: 'loading',
-      products: this.resourceSnapshot.products,
-      navigationEpoch: requestNavigationEpoch,
-      mediaEpoch: requestMediaEpoch,
-      sequence: requestSequence,
-      pageIdentity: requestPageIdentity,
-      ...(this.resourceSnapshot.revision ? { revision: this.resourceSnapshot.revision } : {}),
-      message: force ? uiText('E1168') : uiText('E1169'),
-      ...(this.resourceSnapshot.youtube ? { youtube: this.resourceSnapshot.youtube } : {}),
-    };
-    this.renderResourceSnapshot();
+  private async requestResourceSnapshot(
+    force = false,
+    retryAttempt = 0,
+    queueIfPending = false,
+    manifestRefresh?: true,
+    historyManifest?: ObservedHistoryManifestScan,
+    invalidation?: object,
+  ): Promise<void> {
+    const resourceActivityTicket = this.resourceActivity.begin('request');
     try {
-      await this.onResourceViewRequest(force);
-    } catch (error) {
-      if (
-        this.activeResourceRequestSequence !== requestSequence ||
-        this.resourceSnapshotMutationSequence !== requestMutationSequence ||
-        this.resourcePageIdentity !== requestPageIdentity ||
-        this.resourceNavigationEpoch !== requestNavigationEpoch ||
-        this.resourceMediaEpoch !== requestMediaEpoch
-      ) {
+      if (this.destroyed) return;
+      if (this.resourceRequestPending) {
+        // An explicit refresh takes priority over the manifest join hint in
+        // either arrival order. Non-force reads never downgrade a refresh.
+        if (force && this.resourceRefreshQueued !== true) {
+          this.resourceRefreshQueued = manifestRefresh ? 'manifest' : true;
+          this.queuedHistoryManifest = manifestRefresh ? historyManifest : undefined;
+          this.queuedResourceInvalidation = undefined;
+        } else if (queueIfPending && this.resourceRefreshQueued === undefined) {
+          this.resourceRefreshQueued = false;
+          this.queuedResourceInvalidation = invalidation;
+        } else if (!force && queueIfPending && this.queuedResourceInvalidation !== invalidation) {
+          // An ordinary read or a different request is never discharged by this reply.
+          this.queuedResourceInvalidation = undefined;
+        }
         return;
       }
-      if (isTransientResourceSnapshotError(error)) {
-        const hasAnotherRetry = retryAttempt < RESOURCE_RETRY_DELAYS_MS.length;
+      // A real request, including an explicit or manifest refresh, takes over
+      // the unread notification. Never queue a second read behind it.
+      if (this.resourceRefreshQueued === 'hidden') this.resourceRefreshQueued = undefined;
+      if (!this.onResourceViewRequest) {
+        this.resourceSnapshot = {
+          status: 'error',
+          products: this.resourceSnapshot.products,
+          get error() {
+            return uiText('E1167');
+          },
+        };
+        this.renderResourceSnapshot();
+        return;
+      }
+
+      if (retryAttempt === 0) this.cancelResourceRetry();
+      const requestSequence = ++this.resourceRequestSequence;
+      const requestMutationSequence = this.resourceSnapshotMutationSequence;
+      const requestPageIdentity = this.resourcePageIdentity;
+      const requestNavigationEpoch = this.resourceNavigationEpoch;
+      const requestMediaEpoch = this.resourceMediaEpoch;
+      const ownsRequest = () =>
+        !this.destroyed &&
+        this.activeResourceRequestSequence === requestSequence &&
+        this.resourcePageIdentity === requestPageIdentity &&
+        this.resourceNavigationEpoch === requestNavigationEpoch &&
+        this.resourceMediaEpoch === requestMediaEpoch;
+      this.activeResourceRequestSequence = requestSequence;
+      this.resourceRequestPending = true;
+      this.resourceActionError = undefined;
+      this.resourceSnapshot = {
+        status: 'loading',
+        products: this.resourceSnapshot.products,
+        navigationEpoch: requestNavigationEpoch,
+        mediaEpoch: requestMediaEpoch,
+        sequence: requestSequence,
+        pageIdentity: requestPageIdentity,
+        ...(this.resourceSnapshot.revision ? { revision: this.resourceSnapshot.revision } : {}),
+        message: force ? uiText('E1168') : uiText('E1169'),
+        ...(this.resourceSnapshot.youtube ? { youtube: this.resourceSnapshot.youtube } : {}),
+      };
+      try {
+        this.renderResourceSnapshot();
+        if (!ownsRequest()) return;
+        if (manifestRefresh && historyManifest) await this.onResourceViewRequest(force, manifestRefresh, historyManifest);
+        else if (manifestRefresh) await this.onResourceViewRequest(force, manifestRefresh);
+        else await this.onResourceViewRequest(force);
+      } catch (error) {
+        if (!ownsRequest() || this.resourceSnapshotMutationSequence !== requestMutationSequence)
+          return;
+        if (isTransientResourceSnapshotError(error)) {
+          const hasAnotherRetry = retryAttempt < RESOURCE_RETRY_DELAYS_MS.length;
+          this.resourceSnapshot = {
+            ...this.resourceSnapshot,
+            status: 'loading',
+            message: hasAnotherRetry ? uiText('E1170') : uiText('E1171'),
+          };
+          delete this.resourceSnapshot.error;
+          this.renderResourceSnapshot();
+          if (hasAnotherRetry) this.scheduleResourceRetry(retryAttempt);
+          return;
+        }
         this.resourceSnapshot = {
           ...this.resourceSnapshot,
-          status: 'loading',
-          message: hasAnotherRetry ? uiText('E1170') : uiText('E1171'),
+          status: 'error',
+          error: error instanceof Error ? error.message : uiText('E1172'),
         };
-        delete this.resourceSnapshot.error;
-        this.renderResourceSnapshot();
-        if (hasAnotherRetry) this.scheduleResourceRetry(retryAttempt);
-        return;
+      } finally {
+        try {
+          // Keep the outstanding slot during rendering so reentrant refreshes
+          // update the same queue. A reset retires both the slot and the queue.
+          if (
+            this.activeResourceRequestSequence === requestSequence &&
+            this.resourceRefreshQueued !== undefined
+          ) {
+            this.renderResourceSnapshot();
+          }
+        } finally {
+          if (this.activeResourceRequestSequence === requestSequence) {
+            this.activeResourceRequestSequence = undefined;
+            this.resourceRequestPending = false;
+            const refreshQueued = this.resourceRefreshQueued;
+            const queuedHistoryManifest = this.queuedHistoryManifest;
+            this.resourceRefreshQueued = undefined;
+            this.queuedResourceInvalidation = undefined;
+            this.queuedHistoryManifest = undefined;
+            if (refreshQueued !== undefined) {
+              void this.requestResourceSnapshot(
+                refreshQueued !== false,
+                0,
+                false,
+                refreshQueued === 'manifest' ? true : undefined,
+                refreshQueued === 'manifest' ? queuedHistoryManifest : undefined,
+              );
+            } else this.renderResourceSnapshot();
+          }
+        }
       }
-      this.resourceSnapshot = {
-        ...this.resourceSnapshot,
-        status: 'error',
-        error: error instanceof Error ? error.message : uiText('E1172'),
-      };
     } finally {
-      if (this.activeResourceRequestSequence === requestSequence) {
-        this.activeResourceRequestSequence = undefined;
-        this.resourceRequestPending = false;
-        const refreshQueued = this.resourceForceRefreshQueued;
-        this.resourceForceRefreshQueued = false;
-        this.renderResourceSnapshot();
-        if (refreshQueued) void this.requestResourceSnapshot(true);
-      }
+      this.resourceActivity.end(resourceActivityTicket);
     }
   }
 
@@ -2634,191 +3148,220 @@ export class FloatingPlaybackController {
   private schedulePendingResourceProductRender(): void {
     if (!this.resourceProductRenderPending || this.pendingResourceRenderTimer != null) return;
     this.pendingResourceRenderTimer = this.view.setTimeout(() => {
-      this.pendingResourceRenderTimer = undefined;
-      if (
-        this.shadowRoot.querySelector(
-          '.dock-product[data-menu-open="true"], .dock-variant-trigger[aria-expanded="true"]',
-        )
-      ) {
-        return;
+      const resourceActivityTicket = this.resourceActivity.begin('dispatch');
+      try {
+        this.pendingResourceRenderTimer = undefined;
+        if (
+          this.shadowRoot.querySelector(
+            '.dock-product[data-menu-open="true"], .dock-variant-trigger[aria-expanded="true"]',
+          )
+        ) {
+          return;
+        }
+        this.resourceProductRenderPending = false;
+        this.renderResourceSnapshot();
+      } finally {
+        this.resourceActivity.end(resourceActivityTicket);
       }
-      this.resourceProductRenderPending = false;
-      this.renderResourceSnapshot();
     }, 0);
   }
 
   private renderResourceSnapshot(forceProductReset = false): void {
-    const snapshot = this.resourceSnapshot;
-    this.renderLauncherStatus();
-    const content = this.shadowRoot.querySelector<HTMLElement>(
-      '[data-role="regular-download-content"]',
-    );
-    if (!content) return;
-    if (isYouTubePage(this.doc.URL) && snapshot.youtube) {
-      const youtube =
-        snapshot.youtube.status === 'disabled'
-          ? snapshot.youtube
-          : validateYouTubeInspection(snapshot.youtube, this.doc.URL);
-      if (youtube) {
-        setYouTubeSelectionRefreshing(content, snapshot.status === 'loading');
+    const resourceActivityTicket = this.resourceActivity.begin('render');
+    try {
+      const snapshot = this.resourceSnapshot;
+      if (forceProductReset) {
+        // A merge preview outlives the product cards. Retire its previous
+        // image even when the next generation has the same title and URL.
+        this.previewRenderKeys = new WeakMap();
+        this.previewImages = new WeakMap();
+        const oldPoster = this.shadowRoot.querySelector('[data-role="merge-preview"] .merge-summary-poster');
+        if (oldPoster?.parentElement) {
+          oldPoster.parentElement.dataset.artworkStatus = 'missing-or-unbound';
+          oldPoster.remove();
+        }
+      }
+      this.renderLauncherStatus();
+      const content = this.shadowRoot.querySelector<HTMLElement>(
+        '[data-role="regular-download-content"]',
+      );
+      if (!content) return;
+      if (isYouTubePage(this.doc.URL) && snapshot.youtube) {
+        const youtube =
+          snapshot.youtube.status === 'disabled'
+            ? snapshot.youtube
+            : validateYouTubeInspection(snapshot.youtube, this.doc.URL);
+        if (youtube) {
+          setYouTubeSelectionRefreshing(content, snapshot.status === 'loading');
+          this.closeProductMenus();
+          const cache = this.shadowRoot.querySelector<HTMLButtonElement>(
+            '[data-action="open-cache"]',
+          );
+          if (cache) {
+            cache.disabled = true;
+            cache.title = uiText('E0116');
+          }
+          const notice = this.shadowRoot.querySelector<HTMLElement>(
+            '[data-role="resource-notice"]',
+          );
+          if (notice) notice.hidden = true;
+          const refresh = this.shadowRoot.querySelector<HTMLButtonElement>(
+            '[data-action="refresh-resources"]',
+          );
+          if (refresh) {
+            refresh.disabled = this.resourceRequestPending;
+            refresh.textContent = this.resourceRequestPending ? uiText('E1174') : uiText('E1104');
+          }
+          const indicator = this.shadowRoot.querySelector<HTMLElement>(
+            '[data-role="resource-status"]',
+          );
+          if (indicator) {
+            indicator.dataset.state = 'recognizing';
+            indicator.textContent = '';
+            indicator.setAttribute('aria-label', youTubeStatusText(youtube));
+            indicator.title = youTubeStatusText(youtube);
+          }
+          renderYouTubeInspection(
+            content,
+            youtube,
+            { downloads: true },
+            {
+              sharedControls: 'dock',
+              taskBackButton: this.shadowRoot.querySelector<HTMLButtonElement>(
+                '[data-action="back-from-merge"]',
+              )!,
+              dockPreview: (preview) =>
+                this.renderVideoPreview(
+                  preview,
+                  youtube.title ?? uiText('E0112'),
+                  'youtube.com',
+                  youtube.duration,
+                  preview.classList.contains('merge-summary-preview'),
+                  identifiedYouTubeVideo(youtube, this.doc.URL)?.poster,
+                ),
+            },
+          );
+          content.setAttribute('aria-busy', String(snapshot.status === 'loading'));
+          if (this.mode === 'resources') this.applyPanelPosition();
+          return;
+        }
+      }
+      if (content.hasAttribute('data-youtube-status')) {
+        disposeYouTubeInspection(content);
+        delete content.dataset.youtubeStatus;
+      }
+      const renderGeneration = this.resourceRenderGeneration();
+      const generationChanged = renderGeneration !== this.renderedResourceGeneration;
+      const resetProducts = forceProductReset || generationChanged;
+      if (resetProducts) {
+        if (this.pendingResourceRenderTimer != null) {
+          this.view.clearTimeout(this.pendingResourceRenderTimer);
+          this.pendingResourceRenderTimer = undefined;
+        }
+        this.resourceProductRenderPending = false;
         this.closeProductMenus();
-        const cache = this.shadowRoot.querySelector<HTMLButtonElement>(
-          '[data-action="open-cache"]',
-        );
-        if (cache) {
-          cache.disabled = true;
-          cache.title = uiText('E0116');
-        }
-        const notice = this.shadowRoot.querySelector<HTMLElement>('[data-role="resource-notice"]');
-        if (notice) notice.hidden = true;
-        const refresh = this.shadowRoot.querySelector<HTMLButtonElement>(
-          '[data-action="refresh-resources"]',
-        );
-        if (refresh) {
-          refresh.disabled = this.resourceRequestPending;
-          refresh.textContent = this.resourceRequestPending ? uiText('E1174') : uiText('E1104');
-        }
-        const indicator = this.shadowRoot.querySelector<HTMLElement>(
-          '[data-role="resource-status"]',
-        );
-        if (indicator) {
-          indicator.dataset.state = 'recognizing';
-          indicator.textContent = '';
-          indicator.setAttribute('aria-label', youTubeStatusText(youtube));
-          indicator.title = youTubeStatusText(youtube);
-        }
-        renderYouTubeInspection(
-          content,
-          youtube,
-          { downloads: true },
-          {
-            sharedControls: 'dock',
-            taskBackButton: this.shadowRoot.querySelector<HTMLButtonElement>(
-              '[data-action="back-from-merge"]',
-            )!,
-            dockPreview: (preview) =>
-              this.renderVideoPreview(
-                preview,
-                youtube.title ?? uiText('E0112'),
-                'youtube.com',
-                youtube.duration,
-                preview.classList.contains('merge-summary-preview'),
-                identifiedYouTubeVideo(youtube, this.doc.URL)?.poster,
-              ),
-          },
-        );
-        content.setAttribute('aria-busy', String(snapshot.status === 'loading'));
+        this.closeDockVariantSelects();
+        this.renderedResourceGeneration = renderGeneration;
+      }
+
+      content.setAttribute('aria-busy', String(snapshot.status === 'loading'));
+      const resourceFailure =
+        this.resourceActionError ??
+        (snapshot.status === 'error' ? (snapshot.error ?? uiText('E1175')) : undefined);
+      const resourceIndicator = this.shadowRoot.querySelector<HTMLElement>(
+        '[data-role="resource-status"]',
+      );
+      if (resourceIndicator) {
+        const state = resourceFailure
+          ? 'error'
+          : snapshot.status === 'ready'
+            ? 'success'
+            : 'recognizing';
+        const label =
+          state === 'error'
+            ? uiText('E1177')
+            : state === 'success'
+              ? uiText('E0138')
+              : uiText('E1136');
+        resourceIndicator.dataset.state = state;
+        resourceIndicator.textContent = state === 'error' ? uiText('E1179') : '';
+        resourceIndicator.setAttribute('aria-label', label);
+        resourceIndicator.title = label;
+      }
+      const refresh = this.shadowRoot.querySelector<HTMLButtonElement>(
+        '[data-action="refresh-resources"]',
+      );
+      if (refresh) {
+        refresh.disabled = this.resourceRequestPending;
+        refresh.textContent = snapshot.status === 'loading' ? uiText('E1174') : uiText('E1104');
+      }
+
+      const notice = this.shadowRoot.querySelector<HTMLElement>('[data-role="resource-notice"]');
+      const noticeText = resourceFailure;
+      if (notice) {
+        notice.hidden = !noticeText;
+        notice.dataset.tone = 'error';
+        notice.textContent = messageText(noticeText ?? '');
+      }
+
+      if (snapshot.products.length > 0) {
+        this.reconcileResourceProducts(content, snapshot.products, resetProducts);
         if (this.mode === 'resources') this.applyPanelPosition();
         return;
       }
-    }
-    if (content.hasAttribute('data-youtube-status')) {
-      disposeYouTubeInspection(content);
-      delete content.dataset.youtubeStatus;
-    }
-    const renderGeneration = this.resourceRenderGeneration();
-    const generationChanged = renderGeneration !== this.renderedResourceGeneration;
-    const resetProducts = forceProductReset || generationChanged;
-    if (resetProducts) {
-      if (this.pendingResourceRenderTimer != null) {
-        this.view.clearTimeout(this.pendingResourceRenderTimer);
-        this.pendingResourceRenderTimer = undefined;
+
+      if (
+        !resetProducts &&
+        snapshot.status === 'loading' &&
+        content.querySelector('.product-list')
+      ) {
+        // A transient empty pulse must not tear down a live menu. It is presentation only:
+        // downloads resolve against the current (empty) capability snapshot and stay disabled.
+        for (const button of content.querySelectorAll<HTMLButtonElement>(
+          '[data-action="download-product"]',
+        ))
+          button.disabled = true;
+        return;
       }
-      this.resourceProductRenderPending = false;
-      this.closeProductMenus();
-      this.closeDockVariantSelects();
-      this.renderedResourceGeneration = renderGeneration;
-    }
 
-    content.setAttribute('aria-busy', String(snapshot.status === 'loading'));
-    const resourceFailure =
-      this.resourceActionError ??
-      (snapshot.status === 'error' ? (snapshot.error ?? uiText('E1175')) : undefined);
-    const resourceIndicator = this.shadowRoot.querySelector<HTMLElement>(
-      '[data-role="resource-status"]',
-    );
-    if (resourceIndicator) {
-      const state = resourceFailure
-        ? 'error'
-        : snapshot.status === 'ready'
-          ? 'success'
-          : 'recognizing';
-      const label =
-        state === 'error'
-          ? uiText('E1177')
-          : state === 'success'
-            ? uiText('E0138')
-            : uiText('E1136');
-      resourceIndicator.dataset.state = state;
-      resourceIndicator.textContent = state === 'error' ? uiText('E1179') : '';
-      resourceIndicator.setAttribute('aria-label', label);
-      resourceIndicator.title = label;
-    }
-    const refresh = this.shadowRoot.querySelector<HTMLButtonElement>(
-      '[data-action="refresh-resources"]',
-    );
-    if (refresh) {
-      refresh.disabled = this.resourceRequestPending;
-      refresh.textContent = snapshot.status === 'loading' ? uiText('E1174') : uiText('E1104');
-    }
+      this.reconcileResourceProducts(content, [], resetProducts);
 
-    const notice = this.shadowRoot.querySelector<HTMLElement>('[data-role="resource-notice"]');
-    const noticeText = resourceFailure;
-    if (notice) {
-      notice.hidden = !noticeText;
-      notice.dataset.tone = 'error';
-      notice.textContent = messageText(noticeText ?? '');
-    }
-
-    if (snapshot.products.length > 0) {
-      this.reconcileResourceProducts(content, snapshot.products, resetProducts);
+      const state = this.doc.createElement('div');
+      state.className = 'resource-state';
+      const copy = this.doc.createElement('div');
+      const title = this.doc.createElement('strong');
+      const detail = this.doc.createElement('span');
+      if (snapshot.status === 'loading') {
+        state.dataset.loading = 'true';
+        title.textContent = uiText('E1181');
+        detail.textContent = messageText(snapshot.message ?? uiText('E1182'));
+      } else if (snapshot.status === 'error') {
+        title.textContent = uiText(
+          isSessionQuotaError(snapshot.error) ? 'E_STORAGE_FULL' : 'E1183',
+        );
+        detail.textContent = messageText(snapshot.error ?? uiText('E1184'));
+      } else if (snapshot.status === 'ready') {
+        title.textContent = uiText('E1185');
+        detail.textContent = uiText('E1186');
+      } else {
+        title.textContent = uiText('E1187');
+        detail.textContent = uiText('E1188');
+      }
+      copy.append(title, detail);
+      state.append(copy);
+      if (snapshot.status !== 'loading' && !isSessionQuotaError(snapshot.error)) {
+        const cacheButton = this.doc.createElement('button');
+        cacheButton.type = 'button';
+        cacheButton.className = 'cache-button';
+        cacheButton.dataset.action = 'open-cache';
+        cacheButton.textContent = uiText('E1189');
+        state.append(cacheButton);
+      }
+      content.append(state);
       if (this.mode === 'resources') this.applyPanelPosition();
-      return;
+    } finally {
+      this.resourceActivity.end(resourceActivityTicket);
     }
-
-    if (!resetProducts && snapshot.status === 'loading' && content.querySelector('.product-list')) {
-      // A transient empty pulse must not tear down a live menu. It is presentation only:
-      // downloads resolve against the current (empty) capability snapshot and stay disabled.
-      for (const button of content.querySelectorAll<HTMLButtonElement>(
-        '[data-action="download-product"]',
-      ))
-        button.disabled = true;
-      return;
-    }
-
-    this.reconcileResourceProducts(content, [], resetProducts);
-
-    const state = this.doc.createElement('div');
-    state.className = 'resource-state';
-    const copy = this.doc.createElement('div');
-    const title = this.doc.createElement('strong');
-    const detail = this.doc.createElement('span');
-    if (snapshot.status === 'loading') {
-      state.dataset.loading = 'true';
-      title.textContent = uiText('E1181');
-      detail.textContent = messageText(snapshot.message ?? uiText('E1182'));
-    } else if (snapshot.status === 'error') {
-      title.textContent = uiText(isSessionQuotaError(snapshot.error) ? 'E_STORAGE_FULL' : 'E1183');
-      detail.textContent = messageText(snapshot.error ?? uiText('E1184'));
-    } else if (snapshot.status === 'ready') {
-      title.textContent = uiText('E1185');
-      detail.textContent = uiText('E1186');
-    } else {
-      title.textContent = uiText('E1187');
-      detail.textContent = uiText('E1188');
-    }
-    copy.append(title, detail);
-    state.append(copy);
-    if (snapshot.status !== 'loading' && !isSessionQuotaError(snapshot.error)) {
-      const cacheButton = this.doc.createElement('button');
-      cacheButton.type = 'button';
-      cacheButton.className = 'cache-button';
-      cacheButton.dataset.action = 'open-cache';
-      cacheButton.textContent = uiText('E1189');
-      state.append(cacheButton);
-    }
-    content.append(state);
-    if (this.mode === 'resources') this.applyPanelPosition();
   }
 
   private productQualityPreferenceKey(product: FloatingDockProductModel): string {
@@ -3239,7 +3782,7 @@ export class FloatingPlaybackController {
    * provider media URL or background-issued capability is copied into the open
    * Shadow DOM. The metadata fallback is accepted only when its title matches.
    */
-  private currentVideoPoster(title: string): string | undefined {
+  private currentVideoPoster(title: string, reusable?: string): string | undefined {
     const pageUrl = this.doc.URL;
     const pageIdentity = siteMediaRouteKey(pageUrl);
     if (pageIdentity !== this.resourcePageIdentity) return undefined;
@@ -3251,7 +3794,7 @@ export class FloatingPlaybackController {
       binding.pageIdentity === pageIdentity &&
       binding.mediaEpoch === this.resourceMediaEpoch &&
       binding.titleKey === titleKey &&
-      !this.failedPosterUrls.has(binding.url)
+      (binding.url === reusable || !this.posterAdmission.has(binding.url))
     ) {
       if (binding.elementId == null) return binding.url;
       const active = this.selectedMediaInfo();
@@ -3276,7 +3819,8 @@ export class FloatingPlaybackController {
       : undefined;
     if (metadata?.titleKey !== titleKey) return undefined;
     const metadataPoster = mediaArtworkDisplayUrl(metadata?.url, pageUrl);
-    if (!metadataPoster || this.failedPosterUrls.has(metadataPoster)) return undefined;
+    if (!metadataPoster || (metadataPoster !== reusable && this.posterAdmission.has(metadataPoster)))
+      return undefined;
     return metadataPoster;
   }
 
@@ -3288,79 +3832,132 @@ export class FloatingPlaybackController {
     compact = false,
     identifiedPoster?: string,
   ): void {
-    const platform = floatingMediaPlatform(domain);
-    const poster = identifiedPoster ?? this.currentVideoPoster(title);
-    const renderKey = [
-      platform.kind,
-      title,
-      duration ?? '',
-      poster ?? '',
-      compact ? 'compact' : 'card',
-    ].join('\u0000');
-    if (this.previewRenderKeys.get(preview) === renderKey) return;
-    this.previewRenderKeys.set(preview, renderKey);
-    preview.dataset.platform = platform.kind;
-    preview.setAttribute('role', 'img');
-    preview.setAttribute('aria-label', uiText('E1209', { p1: title, p2: platform.label }));
-    preview.title = platform.label;
-    preview.dataset.artworkStatus = poster ? 'loading' : 'missing-or-unbound';
-    preview.replaceChildren();
+    const resourceActivityTicket = this.resourceActivity.begin('render');
+    try {
+      const platform = floatingMediaPlatform(domain);
+      const keys = this.previewRenderKeys;
+      const images = this.previewImages;
+      const previous = images.get(preview);
+      const keyFor = (url?: string) => [
+        platform.kind,
+        title,
+        duration ?? '',
+        url ?? '',
+        compact ? 'compact' : 'card',
+      ].join('\u0000');
+      // A failed sibling blocks a new request, but cannot evict an already
+      // owned image. Never use a changed DOM source to authorize a new load.
+      const src = previous?.parentElement === preview && !previous.hasAttribute('srcset')
+        ? previous.getAttribute('src') : null;
+      const previousKey = keys.get(preview);
+      const reusable = src && previousKey && src.length < previousKey.length && keyFor(src) === previousKey
+        ? src : undefined;
+      const candidate = identifiedPoster ?? this.currentVideoPoster(title, reusable);
+      if (candidate && candidate === reusable) return;
+      const ticket = candidate ? this.posterAdmission.begin(candidate) : undefined;
+      const poster = ticket ? candidate : undefined;
+      const renderKey = keyFor(poster);
+      if (!poster && previousKey === renderKey) return;
+      images.delete(preview);
+      keys.set(preview, renderKey);
+      preview.dataset.platform = platform.kind;
+      preview.setAttribute('role', 'img');
+      preview.setAttribute('aria-label', uiText('E1209', { p1: title, p2: platform.label }));
+      preview.title = platform.label;
+      preview.dataset.artworkStatus = poster ? 'loading' : 'missing-or-unbound';
+      preview.replaceChildren();
 
-    const fallback = this.doc.createElement('span');
-    fallback.className = 'dock-product-logo';
-    fallback.setAttribute('aria-hidden', 'true');
-    fallback.innerHTML = platformLogoSvg(platform.kind);
-    preview.append(fallback);
+      const fallback = this.doc.createElement('span');
+      fallback.className = 'dock-product-logo';
+      fallback.setAttribute('aria-hidden', 'true');
+      fallback.innerHTML = platformLogoSvg(platform.kind);
+      preview.append(fallback);
 
-    if (poster) {
-      const image = this.doc.createElement('img');
-      image.className = compact ? 'merge-summary-poster' : 'dock-product-poster';
-      image.alt = '';
-      image.decoding = 'async';
-      image.referrerPolicy = 'no-referrer';
-      image.src = poster;
-      image.addEventListener(
-        'load',
-        () => {
-          if (this.previewRenderKeys.get(preview) === renderKey)
-            preview.dataset.artworkStatus = 'ready';
-        },
-        { once: true },
-      );
-      image.addEventListener(
-        'error',
-        () => {
-          if (this.previewRenderKeys.get(preview) !== renderKey) return;
-          this.failedPosterUrls.add(poster);
-          if (this.posterBinding?.url === poster) this.posterBinding = undefined;
-          image.remove();
-          preview.dataset.artworkStatus = 'failed';
-          if (!identifiedPoster) this.previewRenderKeys.delete(preview);
-        },
-        { once: true },
-      );
-      preview.append(image);
-    }
+      if (poster) {
+        const image = this.doc.createElement('img');
+        image.className = compact ? 'merge-summary-poster' : 'dock-product-poster';
+        image.alt = '';
+        image.decoding = 'async';
+        image.referrerPolicy = 'no-referrer';
+        images.set(preview, image);
+        image.src = poster;
+        // The same preview can return to the same URL after replacing its image.
+        // A matching render key alone must not authorize the detached old node.
+        const isCurrentImage = () =>
+          !this.destroyed &&
+          preview.isConnected &&
+          image.parentElement === preview &&
+          images.get(preview) === image &&
+          !image.hasAttribute('srcset') && image.getAttribute('src') === poster &&
+          this.previewRenderKeys === keys &&
+          keys.get(preview) === renderKey;
+        image.addEventListener(
+          'load',
+          () => {
+            const resourceActivityTicket = this.resourceActivity.begin('dispatch');
+            try {
+              if (isCurrentImage() && ticket) {
+                this.posterAdmission.loaded(ticket);
+                preview.dataset.artworkStatus = 'ready';
+              }
+            } finally {
+              this.resourceActivity.end(resourceActivityTicket);
+            }
+          },
+          { once: true },
+        );
+        image.addEventListener(
+          'error',
+          () => {
+            const resourceActivityTicket = this.resourceActivity.begin('dispatch');
+            try {
+              if (!isCurrentImage()) return;
+              this.posterAdmission.failedLoad(poster);
+              images.delete(preview);
+              image.remove();
+              preview.dataset.artworkStatus = 'failed';
+              this.previewRenderKeys.delete(preview);
+            } finally {
+              this.resourceActivity.end(resourceActivityTicket);
+            }
+          },
+          { once: true },
+        );
+        preview.append(image);
+      }
 
-    if (compact) return;
-    const platformLabel = this.doc.createElement('span');
-    platformLabel.className = 'dock-product-platform';
-    platformLabel.textContent = platform.label;
-    preview.append(platformLabel);
-    if (duration != null && Number.isFinite(duration)) {
-      const durationLabel = this.doc.createElement('span');
-      durationLabel.className = 'dock-product-duration';
-      durationLabel.textContent = formatDuration(duration);
-      durationLabel.setAttribute('aria-hidden', 'true');
-      preview.append(durationLabel);
+      if (compact) return;
+      const platformLabel = this.doc.createElement('span');
+      platformLabel.className = 'dock-product-platform';
+      platformLabel.textContent = platform.label;
+      preview.append(platformLabel);
+      if (duration != null && Number.isFinite(duration)) {
+        const durationLabel = this.doc.createElement('span');
+        durationLabel.className = 'dock-product-duration';
+        durationLabel.textContent = formatDuration(duration);
+        durationLabel.setAttribute('aria-hidden', 'true');
+        preview.append(durationLabel);
+      }
+    } finally {
+      this.resourceActivity.end(resourceActivityTicket);
     }
   }
 
   private refreshPosterSurfaces(): void {
-    for (const card of this.shadowRoot.querySelectorAll<HTMLElement>('.dock-product')) {
-      const product = this.resourceSnapshot.products.find(
-        (candidate) => this.dockProductKey(candidate) === card.dataset.productId,
-      );
+    const cards = this.shadowRoot.querySelectorAll<HTMLElement>('.dock-product');
+    const productsByKey = new Map<string, FloatingDockProductModel>();
+    if (cards.length > 0) {
+      for (const product of this.resourceSnapshot.products) {
+        const key = this.dockProductKey(product);
+        // Preserve the old find() first-match behavior even for duplicate keys.
+        if (!productsByKey.has(key)) productsByKey.set(key, product);
+      }
+    }
+    for (const card of cards) {
+      const product =
+        card.dataset.productId === undefined
+          ? undefined
+          : productsByKey.get(card.dataset.productId);
       const preview = card.querySelector<HTMLElement>('.dock-product-preview');
       if (product && preview) {
         this.renderVideoPreview(preview, product.title, product.domain, product.duration);
@@ -3562,7 +4159,7 @@ export class FloatingPlaybackController {
       const items = [
         ...menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
       ];
-      this.view.setTimeout(() => (focusLast ? items.at(-1) : items[0])?.focus(), 0);
+      this.deferFocus(() => (focusLast ? items.at(-1) : items[0]));
     } else {
       this.hideProductMenu(card, menu, trigger);
     }
@@ -3606,7 +4203,7 @@ export class FloatingPlaybackController {
       list.style.removeProperty('visibility');
       const items = [...list.querySelectorAll<HTMLButtonElement>('[role="option"]:not(:disabled)')];
       const selected = items.find((item) => item.getAttribute('aria-selected') === 'true');
-      this.view.setTimeout(() => (focusLast ? items.at(-1) : (selected ?? items[0]))?.focus(), 0);
+      this.deferFocus(() => (focusLast ? items.at(-1) : (selected ?? items[0])));
     }
   }
 
@@ -3698,58 +4295,77 @@ export class FloatingPlaybackController {
     mode: MediaProductCardDownloadMode,
     qualityKey?: string,
   ): Promise<void> {
-    if (this.resourceDownloadingProductId) return;
-    if (!this.onResourceProductDownload) {
-      this.resourceActionError = uiText('E1212');
-      this.renderResourceSnapshot();
-      return;
-    }
-    const product = this.resourceSnapshot.products.find(
-      (candidate) => this.dockProductKey(candidate) === productKey,
-    );
-    if (!product) {
-      this.resourceActionError = uiText('E1213');
-      this.renderResourceSnapshot();
-      return;
-    }
-    const quality = qualityKey
-      ? product.qualities?.find((candidate) => this.dockQualityKey(candidate) === qualityKey)
-      : undefined;
-    const intended = this.resourceQualitySelections.has(this.productQualityPreferenceKey(product))
-      ? this.selectedDockQuality(product)
-      : undefined;
-    const unavailableVideo =
-      mode !== 'audio' &&
-      ((qualityKey != null && !quality) ||
-        (intended != null &&
-          (!intended.token ||
-            !quality ||
-            this.dockQualityKey(intended) !== this.dockQualityKey(quality))));
-    const option = this.dockProductOptions(product).find((candidate) => candidate.mode === mode);
-    if (
-      this.resourceProductsStale ||
-      unavailableVideo ||
-      !option ||
-      !this.dockProductOptionAvailable(option, quality)
-    ) {
-      this.resourceActionError = UNAVAILABLE_DOCK_QUALITY;
-      this.renderResourceSnapshot();
-      return;
-    }
-    const grantToken = this.dockProductGrantToken(product);
-    this.resourceDownloadingProductId = productKey;
-    this.resourceActionError = undefined;
-    this.closeProductMenus();
-    this.renderResourceSnapshot();
+    const resourceActivityTicket = this.resourceActivity.begin('download');
     try {
-      if (quality && mode !== 'audio')
-        await this.onResourceProductDownload(grantToken, mode, quality.token);
-      else await this.onResourceProductDownload(grantToken, mode);
-    } catch (error) {
-      this.resourceActionError = error instanceof Error ? error.message : uiText('E1214');
+      if (this.destroyed || this.resourceDownloadingProductId) return;
+      if (!this.onResourceProductDownload) {
+        this.resourceActionError = uiText('E1212');
+        this.renderResourceSnapshot();
+        return;
+      }
+      const product = this.resourceSnapshot.products.find(
+        (candidate) => this.dockProductKey(candidate) === productKey,
+      );
+      if (!product) {
+        this.resourceActionError = uiText('E1213');
+        this.renderResourceSnapshot();
+        return;
+      }
+      const quality = qualityKey
+        ? product.qualities?.find((candidate) => this.dockQualityKey(candidate) === qualityKey)
+        : undefined;
+      const intended = this.resourceQualitySelections.has(this.productQualityPreferenceKey(product))
+        ? this.selectedDockQuality(product)
+        : undefined;
+      const unavailableVideo =
+        mode !== 'audio' &&
+        ((qualityKey != null && !quality) ||
+          (intended != null &&
+            (!intended.token ||
+              !quality ||
+              this.dockQualityKey(intended) !== this.dockQualityKey(quality))));
+      const option = this.dockProductOptions(product).find((candidate) => candidate.mode === mode);
+      if (
+        this.resourceProductsStale ||
+        unavailableVideo ||
+        !option ||
+        !this.dockProductOptionAvailable(option, quality)
+      ) {
+        this.resourceActionError = UNAVAILABLE_DOCK_QUALITY;
+        this.renderResourceSnapshot();
+        return;
+      }
+      const grantToken = this.dockProductGrantToken(product);
+      // Own only this UI request; navigation/disposal must not cancel the background job.
+      const request = Symbol('resource-download');
+      this.resourceDownloadRequest = request;
+      this.resourceDownloadingProductId = productKey;
+      this.resourceActionError = undefined;
+      let dispatched = false;
+      try {
+        // Menu and render callbacks can throw, navigate, or start a new
+        // request synchronously. Never dispatch the previous page's grant.
+        this.closeProductMenus();
+        if (this.destroyed || this.resourceDownloadRequest !== request) return;
+        this.renderResourceSnapshot();
+        if (this.destroyed || this.resourceDownloadRequest !== request) return;
+        dispatched = true;
+        if (quality && mode !== 'audio')
+          await this.onResourceProductDownload(grantToken, mode, quality.token);
+        else await this.onResourceProductDownload(grantToken, mode);
+      } catch (error) {
+        if (!this.destroyed && this.resourceDownloadRequest === request) {
+          this.resourceActionError = dispatched && error instanceof Error ? error.message : uiText('E1214');
+        }
+      } finally {
+        if (!this.destroyed && this.resourceDownloadRequest === request) {
+          this.resourceDownloadRequest = undefined;
+          this.resourceDownloadingProductId = undefined;
+          this.renderResourceSnapshot();
+        }
+      }
     } finally {
-      this.resourceDownloadingProductId = undefined;
-      this.renderResourceSnapshot();
+      this.resourceActivity.end(resourceActivityTicket);
     }
   }
 
@@ -4029,9 +4645,7 @@ export class FloatingPlaybackController {
     if (visible) {
       this.cancelTransport();
       this.hideTooltip();
-      this.view.setTimeout(() => {
-        layer.querySelector<HTMLButtonElement>('[data-action="cancel-hide"]')?.focus();
-      }, 0);
+      this.deferFocus(() => layer.querySelector<HTMLButtonElement>('[data-action="cancel-hide"]'));
     }
   }
 
@@ -4140,33 +4754,51 @@ export class FloatingPlaybackController {
     if (!visible) this.mergePathPickerError = undefined;
     this.renderMergePathPicker();
     if (visible) {
-      this.view.setTimeout(() => {
+      this.deferFocus(() => {
         const selected = this.shadowRoot.querySelector<HTMLButtonElement>(
           '.merge-path-choice[aria-pressed="true"]:not([data-step-hidden])',
         );
-        (
+        return (
           selected ??
           this.shadowRoot.querySelector<HTMLButtonElement>(
             '.merge-path-choice:not(:disabled):not([data-step-hidden])',
           )
-        )?.focus();
-      }, 0);
+        );
+      });
     } else if (restoreFocus) {
-      this.view.setTimeout(
-        () =>
-          this.shadowRoot
-            .querySelector<HTMLButtonElement>('[data-merge-action="change-path"]')
-            ?.focus(),
-        0,
+      this.deferFocus(() =>
+        this.shadowRoot.querySelector<HTMLButtonElement>('[data-merge-action="change-path"]'),
       );
     }
+  }
+
+  private deferFocus(resolve: () => HTMLElement | null | undefined): void {
+    if (this.deferredFocusTimer != null) this.view.clearTimeout(this.deferredFocusTimer);
+    this.deferredFocusTimer = undefined;
+    if (this.destroyed) return;
+    this.deferredFocusTimer = this.view.setTimeout(() => {
+      const resourceActivityTicket = this.resourceActivity.begin('dispatch');
+      try {
+        this.deferredFocusTimer = undefined;
+        if (this.destroyed) return;
+        const target = resolve();
+        if (!target?.isConnected || target.closest('[hidden], [inert]')) return;
+        target.focus();
+      } finally {
+        this.resourceActivity.end(resourceActivityTicket);
+      }
+    }, 0);
   }
 
   private renderMergePathPicker(): void {
     const layer = this.shadowRoot.querySelector<HTMLElement>('[data-role="merge-path-picker"]');
     if (!layer) return;
-    layer.hidden = !this.mergePathPickerOpen;
-    updateMediaLocationLayout(layer);
+    if (layer.hidden !== !this.mergePathPickerOpen) layer.hidden = !this.mergePathPickerOpen;
+    if (!this.mergePathPickerOpen) {
+      // Keep the authoritative view in memory; paint it when the dialog opens.
+      disposeMediaLocationLayout(layer);
+      return;
+    }
     layer.setAttribute('aria-busy', String(this.mergeActionPending));
     const view = this.mergeDockView;
     const selectedMode = view?.savePreferenceMode ?? view?.pathMode ?? 'automatic';
@@ -4205,13 +4837,14 @@ export class FloatingPlaybackController {
     const error = layer.querySelector<HTMLElement>('[data-role="merge-path-picker-error"]');
     setText(error, sanitizeMergeDiagnosticText(this.mergePathPickerError) ?? '');
     if (error) error.hidden = !this.mergePathPickerError;
+    updateMediaLocationLayout(layer);
   }
 
   private setPlaybackError(message?: string): void {
     this.playbackErrorMessage = message;
     const error = this.shadowRoot.querySelector<HTMLElement>('[data-role="playback-error"]');
     setText(error, messageText(message ?? ''));
-    if (error) error.hidden = !message;
+    if (error && error.hidden !== !message) error.hidden = !message;
   }
 
   private cancelRateDraft(): void {
@@ -4396,6 +5029,7 @@ export class FloatingPlaybackController {
   }
 
   private readonly handleTransportContextMenu = (event: Event): void => {
+    if (this.destroyed) return;
     const button = this.tooltipTarget(event);
     if (!button || !['seek-back', 'seek-forward'].includes(button.dataset.mediaAction ?? ''))
       return;
@@ -4406,6 +5040,7 @@ export class FloatingPlaybackController {
     if (button.disabled || this.navigationPending) return;
     this.animateTransportFeedback(button);
     this.navigationPending = true;
+    this.clearBufferTailTimer();
     const identity = this.transportIdentity;
     // Only an explicit navigation gesture retires the old capture guard. Cached bytes remain intact.
     this.releaseAutoAdvanceGuard();
@@ -4414,13 +5049,14 @@ export class FloatingPlaybackController {
       this.doc,
       button.dataset.mediaAction === 'seek-back' ? 'previous' : 'next',
       (target) => {
-        if (this.mode !== 'playback') return;
+        if (this.destroyed || this.mode !== 'playback') return;
         this.navigationPanelSettledEpoch = undefined;
         this.navigationPanelIntent?.begin(target);
         this.scheduleNavigationPanelExpiry();
       },
     )
       .then((result) => {
+        if (this.destroyed) return;
         if (!result.applied) this.navigationPanelIntent?.clear();
         if (identity !== this.transportIdentity) return;
         this.setPlaybackError(result.applied ? undefined : result.reason || uiText('E1227'));
@@ -4430,6 +5066,7 @@ export class FloatingPlaybackController {
         }
       })
       .catch(() => {
+        if (this.destroyed) return;
         this.navigationPanelIntent?.clear();
         if (identity !== this.transportIdentity) return;
         this.setPlaybackError(uiText('E1228'));
@@ -4437,9 +5074,11 @@ export class FloatingPlaybackController {
         this.syncAutoAdvanceGuard();
       })
       .finally(() => {
+        if (this.destroyed) return;
         this.navigationPending = false;
         // Keep the Agent-admitted snapshot during route transitions.
         this.update(this.mediaElements);
+        this.syncBufferTailLoop();
       });
   };
 
@@ -4491,37 +5130,75 @@ export class FloatingPlaybackController {
 
   private readonly handleVisibilityChange = (): void => {
     if (this.doc.visibilityState === 'hidden') this.handleInteractionBlur();
+    else this.resumeHiddenResourceRead();
   };
 
+  private canSeekBufferTail(binding: string): boolean {
+    return (
+      !this.destroyed &&
+      this.bufferTailEnabled &&
+      !this.navigationPending &&
+      !this.autoAdvanceBindingRetired &&
+      this.bufferTailBinding === binding &&
+      this.transportPointer == null &&
+      !this.manager.hasTemporaryTransport() &&
+      this.cacheSnapshot.status === 'capturing' &&
+      !this.cacheSnapshot.isComplete &&
+      !this.cacheSnapshot.manualWindowReady &&
+      this.autoAdvanceGuard?.getSnapshot().state !== 'terminal-lock'
+    );
+  }
+
   private syncBufferTailLoop(): void {
-    if (
-      !this.bufferTailEnabled ||
-      this.bufferTailBinding !== this.cacheControlIdentity() ||
-      this.transportPointer != null ||
-      this.manager.hasTemporaryTransport() ||
-      this.cacheSnapshot.status !== 'capturing' ||
-      this.cacheSnapshot.isComplete ||
-      this.autoAdvanceGuard?.getSnapshot().state === 'terminal-lock'
-    ) {
+    const binding = this.bufferTailEnabled && !this.destroyed ? this.cacheControlIdentity() : '';
+    if (this.bufferTailEnabled && !this.destroyed && this.bufferTailBinding !== binding) {
+      // Never transfer a prior player's seek preference or revive it on A → B → A.
+      this.bufferTailEnabled = false;
+      this.bufferTailBinding = '';
+      const toggle = this.shadowRoot.querySelector<HTMLInputElement>('[data-role="cache-buffer-tail"]');
+      if (toggle) toggle.checked = false;
+    }
+    if (!this.canSeekBufferTail(binding)) {
       this.clearBufferTailTimer();
       return;
     }
-    if (this.bufferTailTimer != null) return;
+    if (this.bufferTailTimer != null || this.bufferTailRequest != null) return;
+    const request = Symbol('buffer-tail');
+    this.bufferTailRequest = request;
     this.bufferTailTimer = this.view.setTimeout(() => {
+      if (this.bufferTailRequest !== request) return;
       this.bufferTailTimer = undefined;
+      // An ended event can lock the guard without a new capture snapshot.
+      if (!this.canSeekBufferTail(this.cacheControlIdentity()) || binding !== this.bufferTailBinding) {
+        this.bufferTailRequest = undefined;
+        return;
+      }
       void this.manager
         .execute({ action: 'seekToBufferedEnd', safetyMargin: 1.25 }, this.selectedElementId)
-        .finally(() => this.syncBufferTailLoop());
+        .catch((error: unknown) => {
+          if (
+            !this.destroyed &&
+            this.bufferTailRequest === request &&
+            binding === this.cacheControlIdentity()
+          )
+            this.setPlaybackError(error instanceof Error ? error.message : uiText('E1261'));
+        })
+        .finally(() => {
+          if (this.bufferTailRequest !== request) return;
+          this.bufferTailRequest = undefined;
+          this.syncBufferTailLoop();
+        });
     }, 350);
   }
 
   private clearBufferTailTimer(): void {
-    if (this.bufferTailTimer == null) return;
-    this.view.clearTimeout(this.bufferTailTimer);
+    this.bufferTailRequest = undefined;
+    if (this.bufferTailTimer != null) this.view.clearTimeout(this.bufferTailTimer);
     this.bufferTailTimer = undefined;
   }
 
   private syncAutoAdvanceGuard(): void {
+    if (this.destroyed) return;
     const captureSessionActive = [
       'starting',
       'capturing',
@@ -5136,7 +5813,7 @@ export class FloatingPlaybackController {
     if (!launcher) return;
     launcher.style.left = `${Math.round(this.launcherX)}px`;
     launcher.style.top = `${Math.round(this.launcherY)}px`;
-    this.host.dataset.launcherEdge = this.launcherEdge;
+    setAttributeIfChanged(this.host, 'data-launcher-edge', this.launcherEdge);
     const viewport = this.getViewportBounds();
     const availableInward =
       this.launcherEdge === 'left'
@@ -5251,8 +5928,9 @@ export class FloatingPlaybackController {
       this.clampLauncherPosition();
       this.applyLauncherPosition();
     }
-    panel.style.setProperty('--origin-x', `${this.launcherX + LAUNCHER_SIZE / 2 - clampedLeft}px`);
-    panel.style.setProperty('--origin-y', `${this.launcherY + LAUNCHER_SIZE / 2 - clampedTop}px`);
+    // Only the panel consumes this origin. A non-inherited property keeps
+    // changing geometry out of every descendant's custom-property context.
+    panel.style.transformOrigin = `${this.launcherX + LAUNCHER_SIZE / 2 - clampedLeft}px ${this.launcherY + LAUNCHER_SIZE / 2 - clampedTop}px`;
   }
 
   private getViewportBounds(): ViewportBounds {
@@ -5347,19 +6025,24 @@ export class FloatingPlaybackController {
   }
 
   private scheduleDockLayout(): void {
-    if (this.layoutTimer != null) return;
+    if (this.destroyed || this.layoutTimer != null) return;
     this.layoutTimer = this.view.setTimeout(() => {
-      this.layoutTimer = undefined;
-      if (
-        this.mode === 'playback' ||
-        this.mode === 'resources' ||
-        this.mode === 'cache' ||
-        this.mode === 'merge'
-      ) {
-        this.applyPanelPosition();
+      const resourceActivityTicket = this.resourceActivity.begin('dispatch');
+      try {
+        this.layoutTimer = undefined;
+        if (
+          this.mode === 'playback' ||
+          this.mode === 'resources' ||
+          this.mode === 'cache' ||
+          this.mode === 'merge'
+        ) {
+          this.applyPanelPosition();
+        }
+        this.positionOpenProductMenu();
+        this.positionOpenDockVariantList();
+      } finally {
+        this.resourceActivity.end(resourceActivityTicket);
       }
-      this.positionOpenProductMenu();
-      this.positionOpenDockVariantList();
     }, 0);
   }
 
@@ -5374,6 +6057,7 @@ export class FloatingPlaybackController {
     const mutation = this.positionMutation;
     try {
       const stored = await this.positionStore.get(this.positionKey);
+      if (this.destroyed) return;
       const value = stored[this.positionKey];
       if (!isDockPosition(value) || mutation !== this.positionMutation) return;
       this.positionAnchor = {
@@ -5514,6 +6198,18 @@ export class FloatingPlaybackController {
       this.shadowRoot.querySelector('[data-role="merge-title"]'),
       view?.title || uiText('E1210'),
     );
+    const prompt = this.shadowRoot.querySelector<HTMLElement>('[data-role="merge-save-prompt"]');
+    if (prompt) {
+      let hint = '';
+      if (view?.browserSaveMayPrompt && view.pathMode === 'ask') {
+        if (view.state === 'cancelling')
+          hint = uiText(view.cancelRetryable ? 'merge.retryPrompt' : 'merge.cancelPrompt');
+        else if (view.state === 'running' && view.phase === 'saving' && !failure)
+          hint = uiText('merge.savePrompt');
+      }
+      setText(prompt, hint);
+      prompt.hidden = !hint;
+    }
     const statusElement = this.shadowRoot.querySelector<HTMLElement>('[data-role="merge-status"]');
     const attention =
       failure ?? (view?.state === 'permission_required' ? view.status || uiText('E1236') : '');
@@ -5523,7 +6219,9 @@ export class FloatingPlaybackController {
       : /TIMEOUT/.test(failureCode)
         ? uiText('E1240')
         : failure;
-    setText(statusElement, messageText(shortFailure ?? attention));
+    const partial = !this.mergeActionError && view?.state === 'failed'
+      ? savedTrackNotice(view.diagnostics?.savedSeparateTrack) : '';
+    setText(statusElement, [partial, messageText(shortFailure ?? attention)].filter(Boolean).join(' '));
     if (statusElement) {
       statusElement.hidden = !attention;
     }
@@ -5537,14 +6235,17 @@ export class FloatingPlaybackController {
       '[data-role="merge-diagnostics"]',
     );
     if (details) {
-      if (statusElement) details.querySelector('summary')!.after(statusElement);
+      const summary = details.querySelector('summary');
+      if (statusElement && summary && summary.nextSibling !== statusElement) {
+        summary.after(statusElement);
+      }
       const identity = this.mergeViewIdentity(view) ?? '';
       if (this.mergeDiagnosticsIdentity !== identity) {
         details.open = false;
         this.mergeDiagnosticsIdentity = identity;
       }
       details.hidden = diagnosticLines.length === 0 && !attention;
-      details.dataset.attention = attention;
+      setAttributeIfChanged(details, 'data-attention', attention);
       setText(details.querySelector('summary'), details.open ? uiText('E1134') : uiText('E1135'));
     }
     const returnError = this.shadowRoot.querySelector<HTMLElement>(
@@ -5566,91 +6267,32 @@ export class FloatingPlaybackController {
     const stateLabel = this.shadowRoot.querySelector<HTMLElement>(
       '#foxfetch-merge-panel [data-role="merge-state-label"]',
     );
-    const phaseLabel =
-      this.mergeReturnPending || view?.state === 'cancelling'
-        ? uiText('E1147')
-        : view?.state === 'cancelled'
-          ? uiText('E1148')
-          : failure
-            ? uiText('E1242')
-            : view?.state === 'completed'
-              ? uiText('E0176')
-              : view?.state === 'preparing' || !view
-                ? view?.diagnostics?.stage || uiText('E1141')
-                : view.state === 'permission_required'
-                  ? uiText('E1142')
-                  : this.mergePendingAction === 'path'
-                    ? uiText('E1243')
-                    : view.state === 'running'
-                      ? ((
-                          {
-                            get fetching() {
-                              return uiText('E0502');
-                            },
-                            get muxing() {
-                              return uiText('E1143');
-                            },
-                            get saving() {
-                              return uiText('E1145');
-                            },
-                            get verifying() {
-                              return uiText('E1144');
-                            },
-                            get paused() {
-                              return uiText('E1138');
-                            },
-                          } as Record<string, string>
-                        )[view.phase ?? ''] ?? uiText('E1146'))
-                      : this.mergeActionPending
-                        ? uiText('E1244')
-                        : '';
+    const presentation = deriveMergePresentation(view, {
+      failure,
+      actionPending: this.mergeActionPending,
+      returnPending: this.mergeReturnPending,
+      pathPending: this.mergePendingAction === 'path',
+    });
+    const { phaseLabel } = presentation;
     if (stateElement) {
-      const state = failure
-        ? 'error'
-        : !this.mergeActionPending && (view?.state === 'ready' || view?.state === 'completed')
-          ? 'ready'
-          : view?.phase === 'paused' ||
-              view?.state === 'permission_required' ||
-              view?.state === 'cancelled'
-            ? 'waiting'
-            : 'loading';
       const label = messageText(phaseLabel || uiText('E1245'));
-      stateElement.dataset.state = state;
-      stateElement.setAttribute('aria-label', label);
-      stateElement.title = view?.status ? `${label} · ${messageText(view.status)}` : label;
+      setAttributeIfChanged(stateElement, 'data-state', presentation.indicatorState);
+      setAttributeIfChanged(stateElement, 'aria-label', label);
+      setAttributeIfChanged(
+        stateElement,
+        'title',
+        view?.status ? `${label} · ${messageText(view.status)}` : label,
+      );
     }
     setText(stateLabel, messageText(phaseLabel));
     if (stateLabel) stateLabel.hidden = !phaseLabel;
 
-    const ratio =
-      view?.state === 'preparing' || view?.state === 'permission_required'
-        ? null
-        : view?.state === 'completed'
-          ? 1
-          : view?.state === 'ready'
-            ? 0
-            : view?.progress == null
-              ? null
-              : clamp(view.progress, 0, 1);
-    this.host.dataset.mergeStage = failure
-      ? 'failed'
-      : view?.state === 'completed'
-        ? 'complete'
-        : view?.state === 'running' && ['muxing', 'saving', 'verifying'].includes(view.phase ?? '')
-          ? 'merge'
-          : view?.phase === 'paused'
-            ? 'paused'
-            : view?.state === 'preparing'
-              ? 'preparing'
-              : 'download';
+    setAttributeIfChanged(this.host, 'data-merge-stage', presentation.mergeStage);
     updateMediaTaskProgress(
       this.shadowRoot.querySelector('#foxfetch-merge-panel')!,
-      ratio,
+      presentation.ratio,
       status,
-      !failure &&
-        view?.phase !== 'paused' &&
-        view?.state !== 'permission_required' &&
-        view?.state !== 'cancelled',
+      presentation.progressActive,
     );
 
     setText(
@@ -5669,7 +6311,7 @@ export class FloatingPlaybackController {
     );
     if (path) {
       path.disabled = !view || busy || !this.onMergeDockPathModeChange;
-      path.setAttribute('aria-label', uiText('E1249'));
+      setAttributeIfChanged(path, 'aria-label', uiText('E1249'));
     }
     const merge = this.shadowRoot.querySelector<HTMLButtonElement>('[data-merge-action="merge"]');
     if (merge) {
@@ -5689,10 +6331,14 @@ export class FloatingPlaybackController {
         this.mergeActionPending ||
         !view.cancelEnabled ||
         !this.onMergeDockAction ||
-        view.state === 'cancelling';
+        (view.state === 'cancelling' && view.cancelRetryable !== true);
       setText(
         separate.querySelector('span'),
-        view?.state === 'cancelling' ? uiText('E1251') : uiText('E0101'),
+        view?.state === 'cancelling'
+          ? view.cancelRetryable === true
+            ? uiText('merge.retryCancel')
+            : uiText('E1251')
+          : uiText('E0101'),
       );
     }
     this.renderMergePathPicker();
@@ -5714,9 +6360,11 @@ export class FloatingPlaybackController {
           draft.groupId !== snapshot.boundGroupId))
     )
       this.cacheFilenameDraft = undefined;
-    this.host.dataset.cacheStatus = snapshot.status;
+    setAttributeIfChanged(this.host, 'data-cache-status', snapshot.status);
     const progress = Math.min(100, Math.max(0, (snapshot.progressRatio ?? 0) * 100));
-    this.host.style.setProperty('--cache-progress', `${progress}%`);
+    const progressStyle = `${progress}%`;
+    if (this.host.style.getPropertyValue('--cache-progress') !== progressStyle)
+      this.host.style.setProperty('--cache-progress', progressStyle);
     this.renderLauncherStatus();
     setText(
       this.shadowRoot.querySelector('[data-role="cache-message"]'),
@@ -5745,17 +6393,23 @@ export class FloatingPlaybackController {
     );
     const completion = this.shadowRoot.querySelector<HTMLElement>('[data-role="cache-complete"]');
     if (completion) {
-      completion.dataset.complete = String(snapshot.isComplete);
-      completion.textContent = snapshot.isComplete
-        ? uiText('E1252')
-        : snapshot.startedAtBeginning
-          ? uiText('E1253')
-          : uiText('E1108');
+      setAttributeIfChanged(completion, 'data-complete', String(snapshot.isComplete));
+      setText(
+        completion,
+        snapshot.isComplete
+          ? uiText('E1252')
+          : snapshot.manualWindowReady
+            ? uiText('cache.manualWindowReady')
+            : snapshot.startedAtBeginning
+              ? uiText('E1253')
+              : uiText('E1108'),
+      );
     }
     const meter = this.shadowRoot.querySelector<HTMLElement>('[data-role="cache-meter"]');
-    if (meter) meter.style.width = `${progress}%`;
+    if (meter && meter.style.width !== progressStyle) meter.style.width = progressStyle;
     const progressbar = this.shadowRoot.querySelector<HTMLElement>('[role="progressbar"]');
-    progressbar?.setAttribute(
+    setAttributeIfChanged(
+      progressbar,
       'aria-valuetext',
       uiText('E1254', {
         p1: formatDuration(cachedSeconds),
@@ -5766,11 +6420,15 @@ export class FloatingPlaybackController {
       }),
     );
     if (totalSeconds != null) {
-      progressbar?.setAttribute('aria-valuenow', String(Math.min(cachedSeconds, totalSeconds)));
-      progressbar?.setAttribute('aria-valuemax', String(totalSeconds));
+      setAttributeIfChanged(
+        progressbar,
+        'aria-valuenow',
+        String(Math.min(cachedSeconds, totalSeconds)),
+      );
+      setAttributeIfChanged(progressbar, 'aria-valuemax', String(totalSeconds));
     } else {
-      progressbar?.removeAttribute('aria-valuenow');
-      progressbar?.removeAttribute('aria-valuemax');
+      setAttributeIfChanged(progressbar, 'aria-valuenow', null);
+      setAttributeIfChanged(progressbar, 'aria-valuemax', null);
     }
     const auto = this.shadowRoot.querySelector<HTMLInputElement>(
       '[data-role="cache-auto-download"]',
@@ -5781,19 +6439,24 @@ export class FloatingPlaybackController {
     );
     if (bufferTail) {
       bufferTail.checked = this.bufferTailEnabled;
-      bufferTail.disabled =
-        snapshot.status === 'idle' || snapshot.status === 'blocked_drm' || snapshot.isComplete;
+      syncDisabled(
+        bufferTail,
+        snapshot.status === 'idle' || snapshot.status === 'blocked_drm' || snapshot.isComplete ||
+        snapshot.manualWindowReady === true,
+      );
     }
     const preventAutoAdvance = this.shadowRoot.querySelector<HTMLInputElement>(
       '[data-role="cache-prevent-auto-advance"]',
     );
     if (preventAutoAdvance) {
       preventAutoAdvance.checked = this.preventAutoAdvanceEnabled;
-      preventAutoAdvance.disabled =
+      syncDisabled(
+        preventAutoAdvance,
         snapshot.status === 'idle' ||
         snapshot.status === 'blocked_drm' ||
         snapshot.status === 'reload_required' ||
-        snapshot.status === 'error';
+        snapshot.status === 'error',
+      );
     }
     const clearAfter = this.shadowRoot.querySelector<HTMLInputElement>(
       '[data-role="cache-clear-after-download"]',
@@ -5815,66 +6478,62 @@ export class FloatingPlaybackController {
     );
     const trackList = this.shadowRoot.querySelector<HTMLElement>('[data-role="cache-track-list"]');
     if (trackList) {
-      trackList.replaceChildren();
-      if (snapshot.tracks.length === 0) {
-        const empty = this.doc.createElement('div');
-        empty.className = 'track';
-        empty.textContent = uiText('E1257');
-        trackList.append(empty);
-      } else {
-        for (const track of snapshot.tracks) {
-          const row = this.doc.createElement('div');
-          row.className = 'track';
-          const main = this.doc.createElement('span');
-          main.className = 'track-main';
-          main.title = `${track.groupId} · ${track.id}`;
-          main.textContent = `${track.complete ? uiText('E1258') : ''}${track.mime} · ${track.id}`;
-          const meta = this.doc.createElement('span');
-          meta.className = 'track-meta';
-          meta.textContent = formatMseCacheBytes(track.bytes);
-          row.append(main, meta);
-          trackList.append(row);
-        }
-      }
+      renderCacheTrackList(
+        this.doc,
+        trackList,
+        snapshot.tracks,
+        uiText('E1257'),
+        uiText('E1258'),
+        formatMseCacheBytes,
+      );
     }
     const download = this.shadowRoot.querySelector<HTMLButtonElement>(
       '[data-cache-action="download"]',
     );
     const canDownload =
       snapshot.capturedBytes > 0 && snapshot.status !== 'blocked_drm' && !snapshot.downloading;
-    const mergeLikely = snapshot.canMerge;
+    const mergeLikely = snapshot.canMerge || snapshot.manualWindowReady;
     if (download) {
       setText(
         download.querySelector('[data-role="cache-download-label"]'),
         mergeLikely ? uiText('E0084') : uiText('E1113'),
       );
-      download.disabled = !canDownload;
+      syncDisabled(download, !canDownload);
     }
     const reset = this.shadowRoot.querySelector<HTMLButtonElement>(
       '[data-cache-action="reset-reload"]',
     );
-    if (reset) reset.disabled = snapshot.downloading;
+    if (reset) syncDisabled(reset, snapshot.downloading);
     const captureToggle = this.shadowRoot.querySelector<HTMLButtonElement>(
       '[data-cache-action="toggle-capture"]',
     );
     if (captureToggle) {
-      captureToggle.textContent = snapshot.status === 'paused' ? uiText('E1259') : uiText('E1119');
-      captureToggle.disabled =
-        snapshot.downloading || (snapshot.status !== 'capturing' && snapshot.status !== 'paused');
+      setText(captureToggle, snapshot.status === 'paused' ? uiText('E1259') : uiText('E1119'));
+      syncDisabled(
+        captureToggle,
+        snapshot.downloading || (snapshot.status !== 'capturing' && snapshot.status !== 'paused'),
+      );
     }
     if (this.mode === 'cache') this.syncMode();
   }
 
   private async execute(command: Parameters<PlaybackManager['execute']>[0]): Promise<void> {
+    if (this.destroyed) return;
     const identity = this.transportIdentity;
     try {
       const result = await this.manager.execute(command, this.selectedElementId);
-      if (identity !== this.transportIdentity) return;
+      if (this.destroyed || identity !== this.transportIdentity) return;
       this.setPlaybackError(result.applied ? undefined : uiText('E1260'));
     } catch (error) {
-      if (identity === this.transportIdentity)
+      if (!this.destroyed && identity === this.transportIdentity)
         this.setPlaybackError(error instanceof Error ? error.message : uiText('E1261'));
     }
-    if (identity === this.transportIdentity) this.update(this.manager.getMediaElements());
+    if (!this.destroyed && identity === this.transportIdentity)
+      this.update(this.manager.getMediaElements());
   }
 }
+
+// Keep the actual no-IO reader from this module evaluation. A mutable prototype
+// replacement is rejected before the observation can execute it.
+const retainedControllerResourceReadiness =
+  FloatingPlaybackController.prototype.readResourceWorkflowReadiness;

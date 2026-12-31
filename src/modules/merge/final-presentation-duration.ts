@@ -1,6 +1,7 @@
 import { mergeError } from './errors';
 import { inspectIsoBmffTimeline } from './iso-bmff-timeline';
 import { checkMergeAborted, withMergeDeadline } from './runtime-control';
+import { inheritBlobReadScope } from './blob-read-scope';
 
 export interface ExpectedFinalPresentationDuration {
   /** Zero-based decode/sample-table index, independently obtained from the source. */
@@ -33,9 +34,17 @@ function invalid(): never {
  */
 export async function restoreFinalPresentationDuration(
   outputBlob: Blob,
-  expected: ExpectedFinalPresentationDuration,
+  source: ExpectedFinalPresentationDuration,
   signal?: AbortSignal,
 ): Promise<Blob> {
+  // Validate and consume the same evidence across all asynchronous reads.
+  const expected = {
+    sampleCount: source.sampleCount,
+    sampleIndex: source.sampleIndex,
+    timescale: source.timescale,
+    durationTicks: source.durationTicks,
+    timestampSeconds: source.timestampSeconds,
+  };
   if (
     !Number.isSafeInteger(expected.sampleCount) ||
     expected.sampleCount < 1 ||
@@ -304,5 +313,8 @@ export async function restoreFinalPresentationDuration(
   };
   const rebuilt = rebuild(root);
   checkMergeAborted(signal);
-  return new Blob([outputBlob.slice(0, moovStart), ...rebuilt.parts], { type: outputBlob.type });
+  return inheritBlobReadScope(
+    new Blob([outputBlob.slice(0, moovStart), ...rebuilt.parts], { type: outputBlob.type }),
+    outputBlob,
+  );
 }

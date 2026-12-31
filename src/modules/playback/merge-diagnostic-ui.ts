@@ -10,6 +10,12 @@ function seconds(value: number | undefined): string | undefined {
     : undefined;
 }
 
+export function savedTrackNotice(track: unknown): string {
+  if (track === 'video') return uiText('merge.videoSavedOnly');
+  if (track === 'audio') return uiText('merge.audioSavedOnly');
+  return '';
+}
+
 /** Whitelist each displayed field; never stringify a worker/runtime object. */
 export function mergeDiagnosticLines(
   diagnostics: MergeDockView['diagnostics'],
@@ -17,6 +23,8 @@ export function mergeDiagnosticLines(
   formatBytes: (bytes: number) => string,
 ): string[] {
   const lines: string[] = [];
+  const saved = savedTrackNotice(diagnostics?.savedSeparateTrack);
+  if (saved) lines.push(saved);
   const reason = sanitizeMergeDiagnosticText(diagnostics?.reason)?.trim();
   const safeFailure = sanitizeMergeDiagnosticText(failure)?.trim();
   const equivalentText = (value: string) =>

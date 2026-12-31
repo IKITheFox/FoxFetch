@@ -5,6 +5,7 @@ import type {
   MediaAccessIntentStaged,
   TabMediaState,
 } from '../../shared/types';
+import { cancelAfterStage } from './permission-request';
 
 export const FULL_MEDIA_ACCESS_PERMISSIONS: chrome.permissions.Permissions = {
   permissions: ['webRequest'],
@@ -17,7 +18,7 @@ export function createMediaAccessIntent(action: MediaAccessIntentAction): MediaA
       typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID()
         : `media-access-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
-    action,
+    action: structuredClone(action),
     createdAt: Date.now(),
   };
 }
@@ -39,7 +40,11 @@ export function assertMediaAccessIntentContext(
 }
 
 export async function hasFullMediaAccess(): Promise<boolean> {
-  return chrome.permissions.contains(FULL_MEDIA_ACCESS_PERMISSIONS).catch(() => false);
+  try {
+    return (await chrome.permissions.contains(FULL_MEDIA_ACCESS_PERMISSIONS)) === true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -67,31 +72,28 @@ export async function runMediaAccessIntent(
   client: MediaAccessIntentClient,
 ): Promise<MediaAccessIntentResult> {
   const intent = createMediaAccessIntent(action);
-  const staged = client.stage(intent);
+  const staged = client.stage(structuredClone(intent));
   let cancelled = false;
   let permission: Promise<boolean>;
   try {
     permission = requestFullMediaAccess();
   } catch (error) {
-    void staged.then(
-      () => client.cancel(intent.id).catch(() => undefined),
-      () => undefined,
-    );
+    void cancelAfterStage(staged, () => client.cancel(intent.id));
     throw error;
   }
 
   try {
-    await staged;
-    const granted = await permission;
+    // Observe native rejection immediately, even while storage is pending.
+    const [, granted] = await Promise.all([staged, permission]);
     if (!granted) {
-      await client.cancel(intent.id).catch(() => undefined);
+      await cancelAfterStage(staged, () => client.cancel(intent.id));
       cancelled = true;
       throw new Error('未获得完整媒体访问权限，无法创建合并下载任务');
     }
     return await client.commit(intent.id);
   } catch (error) {
     if (!cancelled && !(await hasFullMediaAccess())) {
-      await client.cancel(intent.id).catch(() => undefined);
+      await cancelAfterStage(staged, () => client.cancel(intent.id));
     }
     throw error;
   }

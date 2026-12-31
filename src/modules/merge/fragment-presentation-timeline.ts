@@ -17,6 +17,7 @@ export interface FragmentPresentationSample {
 export interface FragmentPresentationTimeline {
   trackId: number;
   timescale: number;
+  sampleDescription: { start: number; end: number };
   samples: readonly FragmentPresentationSample[];
   /** Only non-final fragment maximum-PTS samples; values are presentation ticks. */
   tailOverrides: ReadonlyMap<number, number>;
@@ -48,7 +49,7 @@ function invalid(): never {
 }
 
 /**
- * Narrow proof for a complete, single-video fMP4. It reads no mdat payload and
+ * Narrow proof for a complete, single-track fMP4. It reads no mdat payload and
  * changes nothing. It does not establish codec/DRM/payload fidelity, and never
  * applies edits: callers must prove those separately and match every packet's
  * sequence, raw PTS and byte size before consuming a tail override.
@@ -60,7 +61,15 @@ function invalid(): never {
 export async function inspectFragmentPresentationTimeline(
   blob: Blob,
   signal?: AbortSignal,
+  kind: 'video' | 'audio' = 'video',
+  maxSamples: number = FRAGMENT_TIMELINE_LIMITS.samples,
 ): Promise<FragmentPresentationTimeline | null> {
+  if (
+    !Number.isSafeInteger(maxSamples) ||
+    maxSamples <= 0 ||
+    maxSamples > FRAGMENT_TIMELINE_LIMITS.samples
+  )
+    invalid();
   let metadataBytes = 0;
   let visited = 0;
   const safe = (value: number) => {
@@ -167,21 +176,39 @@ export async function inspectFragmentPresentationTimeline(
   const timescale = mdhd.getUint32(mdhd.getUint8(0) ? 20 : 12);
   if (!timescale || mdhd.getUint32(0) & 0xffffff) invalid();
   const hdlr = await payload(one(media, 'hdlr'));
-  if (hdlr.byteLength < 24 || hdlr.getUint32(0) !== 0 || typeAt(hdlr, 8) !== 'vide') invalid();
+  if (
+    hdlr.byteLength < 24 ||
+    hdlr.getUint32(0) !== 0 ||
+    typeAt(hdlr, 8) !== (kind === 'video' ? 'vide' : 'soun')
+  )
+    invalid();
   const stbl = await children(one(await children(one(media, 'minf')), 'stbl'));
   const stsdBox = one(stbl, 'stsd');
   if (stsdBox.end - stsdBox.payload < 8) invalid();
   const stsd = await read(stsdBox.payload, stsdBox.payload + 8);
   if (stsd.getUint32(0) !== 0 || stsd.getUint32(4) !== 1) invalid();
   const entries = await boxes(stsdBox.payload + 8, stsdBox.end);
-  if (
-    entries.length !== 1 ||
-    !['avc1', 'avc3', 'hvc1', 'hev1', 'dvh1', 'dvhe', 'av01', 'vp09'].includes(entries[0]!.type) ||
-    entries[0]!.end - entries[0]!.payload < 78
-  )
-    invalid();
-  const visual = await read(entries[0]!.payload, entries[0]!.payload + 78);
-  if (visual.getUint16(6) !== 1 || !visual.getUint16(24) || !visual.getUint16(26)) invalid();
+  if (entries.length !== 1) invalid();
+  const entry = entries[0]!;
+  if (kind === 'audio') {
+    if (entry.type !== 'mp4a' || entry.end - entry.payload < 28) invalid();
+    const sound = await read(entry.payload, entry.payload + 28);
+    if (
+      sound.getUint16(6) !== 1 ||
+      sound.getUint16(8) !== 0 ||
+      !sound.getUint16(16) ||
+      !sound.getUint32(24)
+    )
+      invalid();
+  } else {
+    if (
+      !['avc1', 'avc3', 'hvc1', 'hev1', 'dvh1', 'dvhe', 'av01', 'vp09'].includes(entry.type) ||
+      entry.end - entry.payload < 78
+    )
+      invalid();
+    const visual = await read(entry.payload, entry.payload + 78);
+    if (visual.getUint16(6) !== 1 || !visual.getUint16(24) || !visual.getUint16(26)) invalid();
+  }
   // No hidden nonfragmented samples or ambiguous alternate descriptions.
   for (const type of ['stts', 'stsc']) {
     const table = await payload(one(stbl, type));
@@ -280,7 +307,7 @@ export async function inspectFragmentPresentationTimeline(
       const runFlags = trun.getUint32(0) & 0xffffff;
       if (runFlags & ~0xf05 || (runFlags & 4 && runFlags & 0x400)) invalid();
       const count = trun.getUint32(4);
-      if (!count || samples.length + count > FRAGMENT_TIMELINE_LIMITS.samples) invalid();
+      if (!count || samples.length + count > maxSamples) invalid();
       const stride =
         (runFlags & 0x100 ? 4 : 0) +
         (runFlags & 0x200 ? 4 : 0) +
@@ -336,7 +363,7 @@ export async function inspectFragmentPresentationTimeline(
     if (summaries.length && minimum <= summaries.at(-1)!.maximum) invalid();
     summaries.push({ minimum, maximum: tail.timestampTicks, tail });
   }
-  // Every byte in this narrow single-video mdat set must be referenced once.
+  // Every byte in this narrow single-track mdat set must be referenced once.
   // This rules out aliased offsets, missing samples, unaccounted tracks and gaps.
   const byPosition = [...samples].sort((a, b) => a.dataOffset - b.dataOffset);
   let sampleIndex = 0;
@@ -360,6 +387,7 @@ export async function inspectFragmentPresentationTimeline(
   return {
     trackId,
     timescale,
+    sampleDescription: { start: stsdBox.start, end: stsdBox.end },
     samples,
     tailOverrides,
     finalPresentation: {

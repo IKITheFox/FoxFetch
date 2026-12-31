@@ -1,6 +1,6 @@
 {
   "name": "foxfetch",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "FoxFetch - 网页媒体下载与播放控制浏览器扩展",
   "type": "module",
   "private": true,

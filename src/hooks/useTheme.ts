@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 
 import type { ThemeMode } from '../shared/types';
-import { applyUiTheme } from '../shared/ui-theme';
+import { applyUiTheme, revealUiTheme } from '../shared/ui-theme';
 
 export type ResolvedTheme = 'light' | 'dark';
 
@@ -9,7 +9,7 @@ function readSystemTheme(): ResolvedTheme {
   return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
-export function useTheme(mode: ThemeMode): ResolvedTheme {
+export function useTheme(mode: ThemeMode, apply: boolean | 'reveal' = true): ResolvedTheme {
   const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(() => readSystemTheme());
 
   useEffect(() => {
@@ -27,8 +27,13 @@ export function useTheme(mode: ThemeMode): ResolvedTheme {
   );
 
   useLayoutEffect(() => {
-    applyUiTheme(mode, resolved === 'dark');
-  }, [mode, resolved]);
+    if (!apply) return;
+    if (apply === 'reveal' && document.documentElement.dataset.uiThemeReady !== 'true') {
+      revealUiTheme(mode, resolved === 'dark');
+    } else {
+      applyUiTheme(mode, resolved === 'dark');
+    }
+  }, [mode, resolved, apply]);
 
   return resolved;
 }

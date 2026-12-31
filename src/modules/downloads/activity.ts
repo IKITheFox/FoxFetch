@@ -6,6 +6,40 @@ import type {
 
 export const DOWNLOAD_ACTIVITY_TERMINAL_MS = 12_000;
 
+/** Local evidence of native event delivery. The Worker still needs fresh,
+ * exact-ID native reads to establish the contents of the browser's records. */
+export function createNativeDownloadEventObservation() {
+  const owner = {};
+  let epoch = {};
+  let listening = false;
+  const noteChange = (): void => {
+    // No event payload or native download IDs are retained by this source.
+    epoch = {};
+  };
+  return {
+    noteChange,
+    read: () => ({ owner, epoch, settled: listening }),
+    // The Worker calls this only after its ordinary onChanged registration.
+    listen(downloads: Pick<typeof chrome.downloads, 'onCreated' | 'onErased'>): void {
+      if (listening) return;
+      try {
+        const { onCreated, onErased } = downloads;
+        onCreated.addListener(noteChange);
+        try {
+          onErased.addListener(noteChange);
+        } catch {
+          onCreated.removeListener(noteChange);
+          return;
+        }
+        listening = true;
+      } catch {
+        // Missing optional observation leaves the source unsettled without
+        // altering ordinary terminal download settlement or Worker startup.
+      }
+    },
+  };
+}
+
 export function sameDownloadActivityOwner(
   left: DownloadActivityOwner | undefined,
   right: DownloadActivityOwner,
@@ -26,19 +60,28 @@ export function presentDownloadActivity(
   now = Date.now(),
   pendingStarts = 0,
 ): DownloadActivityView {
-  const owned = records.filter((record) => sameDownloadActivityOwner(record.owner, owner));
-  const active = owned.filter(
-    (record) => record.state === 'downloading' || record.state === 'queued',
-  );
+  let activeCount = 0;
+  let downloading = false;
+  let recent: DownloadRecord | undefined;
+  let latest = -Infinity;
+  for (const record of records) {
+    if (!sameDownloadActivityOwner(record.owner, owner)) continue;
+    if (record.state === 'downloading') downloading = true;
+    if (record.state === 'downloading' || record.state === 'queued') activeCount++;
+    const timestamp = record.updatedAt;
+    if (timestamp > latest) {
+      latest = timestamp;
+      recent = record;
+    }
+  }
   const pending = Math.max(0, Math.floor(pendingStarts));
-  const recent = [...owned].sort((a, b) => b.updatedAt - a.updatedAt)[0];
   let state: DownloadActivityView['state'] = 'idle';
-  if (active.some((record) => record.state === 'downloading')) state = 'downloading';
-  else if (active.length || pending) state = 'preparing';
+  if (downloading) state = 'downloading';
+  else if (activeCount || pending) state = 'preparing';
   else if (
     recent &&
-    now >= recent.updatedAt &&
-    now - recent.updatedAt < DOWNLOAD_ACTIVITY_TERMINAL_MS
+    now >= latest &&
+    now - latest < DOWNLOAD_ACTIVITY_TERMINAL_MS
   ) {
     state =
       recent.state === 'complete'
@@ -53,8 +96,8 @@ export function presentDownloadActivity(
     revision,
     state,
     // Only admitted records are counted. A pending batch is not one download.
-    activeCount: active.length,
-    updatedAt: active.length || pending ? now : (recent?.updatedAt ?? now),
+    activeCount,
+    updatedAt: activeCount || pending || !recent ? now : latest,
   };
 }
 

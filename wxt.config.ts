@@ -1,15 +1,68 @@
+import { resolve } from 'node:path';
 import { defineConfig } from 'wxt';
+import { computeAgentBuildId } from './scripts/agent-build-identity';
+import { privateMainProofCompletion } from './scripts/private-main-proof-plugin';
+import { orderBilibiliStaticOwnerScripts } from './scripts/bilibili-static-order';
+import { CACHE_WORKER_PATH, MERGE_WORKER_PATH } from './src/shared/constants';
+
+const agentBuildId = computeAgentBuildId(import.meta.dirname);
+const mediaWorkers = [
+  {
+    host: 'cache-host',
+    name: 'cache.worker-entry',
+    path: CACHE_WORKER_PATH,
+    source: 'src/entrypoints/cache-host/cache.worker.ts',
+  },
+  {
+    host: 'offscreen',
+    name: 'merge.worker-entry',
+    path: MERGE_WORKER_PATH,
+    source: 'src/entrypoints/job/merge.worker.ts',
+  },
+];
 
 export default defineConfig({
   srcDir: 'src',
   modules: ['@wxt-dev/module-react'],
+  hooks: {
+    'build:manifestGenerated': (_wxt, manifest) => orderBilibiliStaticOwnerScripts(manifest),
+    'vite:build:extendConfig': (entries, config) => {
+      const workers = mediaWorkers.filter(({ host }) => entries.some(({ name }) => name === host));
+      if (!workers.length) return;
+      // Both extension pages and their module workers share this build graph.
+      // Each page still starts its own worker for the original protocol.
+      const rollup = config.build?.rollupOptions;
+      const input = rollup?.input;
+      const output = rollup?.output;
+      if (!rollup || typeof input !== 'object' || !input || Array.isArray(input) || !output || Array.isArray(output)) {
+        throw new Error('Media worker entries require named inputs and an output for the extension pages.');
+      }
+      const originalNames = output.entryFileNames;
+      const paths = new Map(workers.map(({ name, path }) => [name, path]));
+      rollup.input = {
+        ...input,
+        ...Object.fromEntries(workers.map(({ name, source }) => [name, resolve(import.meta.dirname, source)])),
+      };
+      output.entryFileNames = (entry) =>
+        paths.get(entry.name) ??
+        (typeof originalNames === 'function' ? originalNames(entry) : originalNames ?? '[name].js');
+    },
+  },
   vite: () => ({
+    define: { __FOXFETCH_AGENT_BUILD_ID__: JSON.stringify(agentBuildId) },
+    plugins: [
+      privateMainProofCompletion({
+        ...(process.env.FOXFETCH_MAIN_PROOF_AUDIT_DIR
+          ? { auditDirectory: process.env.FOXFETCH_MAIN_PROOF_AUDIT_DIR }
+          : {}),
+      }),
+    ],
     // Chrome cannot reliably reuse extension preloads across execution worlds.
     // Keep normal module imports, but omit HTML and dynamic-import preload hints.
     build: { modulePreload: false },
   }),
   manifest: {
-    version_name: '1.0.2 Beta',
+    version_name: '1.0.3 Beta',
     name: '__MSG_extensionName__',
     description: '__MSG_extensionDescription__',
     default_locale: 'zh_CN',

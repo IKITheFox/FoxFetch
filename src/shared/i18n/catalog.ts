@@ -137,9 +137,7 @@ export const messages = {
   E0099: ['无结果时刷新重试', 'Reload and retry if no results appear'],
   E0100: ['关闭', 'Close'],
   E0101: ['取消', 'Cancel'],
-  E0102: ['正在准备{p1}', 'Preparing {p1}…'],
   E0103: ['正在准备下载', 'Preparing download…'],
-  E0104: ['选择{p1}内容', 'Choose {p1} content'],
   E0105: ['选择下载内容', 'Choose download content'],
   E0106: ['正在加载…', 'Loading…'],
   E0107: ['跟随系统', 'System'],
@@ -512,7 +510,6 @@ export const messages = {
   E0244: ['真实媒体源尚未解析完成', 'Media source analysis is not complete yet.'],
   E0245: ['媒体列表已失效，请重新解析', 'The media list is outdated. Analyze again.'],
   E0246: ['解析结果已过期，请重新解析', 'The analysis results expired. Analyze again.'],
-  E0247: ['常规下载失败{p1}', 'Regular download failed{p1}'],
   E0248: ['标签页缺少 ID', 'The tab has no ID.'],
   E0249: [
     '当前页面受浏览器保护，扩展无法扫描',
@@ -771,6 +768,41 @@ export const messages = {
   ],
   E0384: ['请检查设置中的输入内容。', 'Check the values entered in settings.'],
   E0385: ['设置已保存', 'Settings saved'],
+  'settings.notificationsPending': [
+    '设置已保存；部分页面通知待完成，旧页面请手动重开。',
+    'Settings saved. Reopen any tabs that still show the old settings.',
+  ],
+  'settings.receiptPending': [
+    '偏好已写入，保存回执待恢复；请勿重复保存',
+    'Preferences written. Do not save again while confirmation is pending.',
+  ],
+  'settings.partialWrite': [
+    '设置可能部分写入；原值已保留，请重新打开检查恢复状态',
+    'Some settings may have been written. The original values were kept. Reopen settings to check recovery.',
+  ],
+  'settings.saveQueued': [
+    '保存已受理但尚未完成，请读取回执，不要重复提交',
+    'Save in progress. Do not submit again. Check the save confirmation.',
+  ],
+  'settings.importLabel': ['确认设置候选导入', 'Confirm preference import'],
+  'settings.importHint': [
+    '检测到旧版本或外部偏好。确认后导入这些偏好，并明确选择保存模式；原目录权限、文件和历史不会删除，页面不会自动刷新。',
+    'Preferences from an earlier version or another source were found. Choose a save mode to import them. Folder permissions, files and history will be kept. Pages will not refresh automatically.',
+  ],
+  'settings.importPending': [
+    '偏好已写入；回执待恢复，请勿重复导入。',
+    'Preferences written. Do not import again while confirmation is pending.',
+  ],
+  'settings.imported': [
+    '候选偏好已导入；页面通知待完成时请手动重开旧页面。',
+    'Preferences imported. Reopen any tabs that still show the old settings.',
+  ],
+  'settings.importFailed': [
+    '候选导入未完成，原值已保留。',
+    'Import incomplete. The original settings were kept.',
+  ],
+  'settings.importAsk': ['确认导入并每次询问', 'Import and ask each time'],
+  'settings.importDefault': ['确认导入并使用默认位置', 'Import and use the default location'],
   E0386: ['无法保存设置，请重试。', 'Could not save settings. Please retry.'],
   E0389: [
     '移除权限可能使正在下载的任务失败。是否继续？',
@@ -1355,6 +1387,14 @@ export const messages = {
     '浏览器未能保存输出文件，请更换保存位置后重试。',
     'The browser could not save the output file. Choose another save location and retry.',
   ],
+  'merge.outputVerificationFailed': [
+    '输出文件校验失败。请勿使用未通过校验的文件，请重新下载。',
+    'Output file verification failed. Download the file again before using it.',
+  ],
+  'merge.outputSaveUnconfirmed': [
+    '无法确认文件已保存。请先检查浏览器下载记录和保存目录，再决定是否重试。',
+    'Could not confirm that the file was saved. Check your browser download history and destination folder before retrying.',
+  ],
   E0687: [
     '无法读取生成的文件，未将其保存为完整媒体。',
     'Could not read the generated file. It was not saved as complete media.',
@@ -1394,16 +1434,16 @@ export const messages = {
   E0696: ['合并任务已取消。', 'Merge task canceled.'],
   E0697: ['媒体来源无效或不受支持。', 'The media source is invalid or unsupported.'],
   E0698: [
-    '音视频时间线或媒体身份不匹配，可选择分别下载。',
-    'Video and audio timelines or media identities do not match. You can download them separately.',
+    '音视频时间线或媒体身份不匹配，请重新选择视频。',
+    'Video and audio timelines or media identities do not match. Select the video again.',
   ],
   E0699: [
-    '媒体文件格式无法安全读取，可选择分别下载。',
-    'The media format cannot be read safely. You can download the tracks separately.',
+    '媒体文件格式无法安全读取，已停止合并。',
+    'The media format cannot be read safely. Merging has stopped.',
   ],
   E0700: [
-    '当前音视频格式无法无损合并，可选择分别下载。',
-    'These video and audio formats cannot be combined losslessly. You can download them separately.',
+    '当前音视频格式无法无损合并，请尝试其他清晰度。',
+    'These video and audio formats cannot be combined losslessly. Try another quality setting.',
   ],
   E0701: [
     'HDR 或杜比视界信息未通过检查，无法生成完整视频。',
@@ -2480,7 +2520,7 @@ export const messages = {
   E1130: ['终止并返回', 'Stop and go back'],
   E1131: ['关闭 FoxFetch 媒体控制器？', 'Close the FoxFetch media controller?'],
   E1132: [
-    '关闭后，可按 Alt+Shift+M；也可点击浏览器工具栏的 FoxFetch，再点“倍速”重新打开。进入新视频路由时也会恢复。',
+    '关闭后，可按 Alt+Shift+M；也可点击浏览器工具栏的 FoxFetch，再点“控制器”重新打开。进入新视频路由时也会恢复。',
     'To reopen it, press Alt+Shift+M, or click FoxFetch in the browser toolbar and choose Controller. It will also reopen when you navigate to a new video.',
   ],
   E1133: ['确认关闭', 'Confirm close'],
@@ -2644,6 +2684,7 @@ export const messages = {
   E1251: ['取消中', 'Canceling…'],
   E1252: ['已完整缓存', 'Fully cached'],
   E1253: ['缓存未完整', 'Cache incomplete'],
+  'cache.manualWindowReady': ['可手动合并', 'Manual merge available'],
   E1254: ['已缓存 {p1}{p2}', 'Cached {p1}{p2}'],
   E1255: ['，总时长未知', ', total duration unknown'],
   E1256: ['，总时长 {p1}', ', total duration {p1}'],
@@ -2909,7 +2950,6 @@ export const messages = {
     '当前缓存中没有同一媒体源内可安全配对的视频轨与音频轨。',
     'The current cache has no safely matched video and audio tracks from the same media source.',
   ],
-  E1399: ['无法安全合并：{p1}', 'Cannot combine safely: {p1}'],
   E1400: [
     '当前浏览器不支持合并文件所需的安全保存接口，请升级浏览器或使用“分别保存”。',
     'This browser does not support the secure save interface required for merged files. Update the browser or use Save separately.',
@@ -2940,6 +2980,10 @@ export const messages = {
   E1409: [
     '扩展内部合并文件与验证结果大小不一致，未向目标文件写入内容。',
     'The internal merged file size does not match verification results. No content was written to the destination file.',
+  ],
+  'merge.cacheRetained': [
+    '未确认全部缓存已保存，缓存已保留。请检查下载结果后再手动清理。',
+    'The full cache could not be confirmed as saved. It has been kept. Check the download before clearing it manually.',
   ],
   E1410: [
     '音视频已无损合并并验证，已提交到 {p1}/{p2}（{p3}）；捕获仍可继续。',
@@ -3186,7 +3230,6 @@ export const messages = {
   E1496: ['MP4 box 数量异常，已停止解析。', 'The MP4 box count is abnormal. Parsing was stopped.'],
   E1497: ['MP4 子 box 头被截断。', 'The MP4 child box header is truncated.'],
   E1498: ['MP4 box 尺寸超出安全范围。', 'The MP4 box size exceeds the safe range.'],
-  E1499: ['MP4 {p1} box 尺寸无效。', 'Invalid MP4 {p1} box size.'],
   E1500: [
     'MP4 初始化或 moof 元数据过大，无法安全解析。',
     'MP4 initialization or moof metadata is too large to parse safely.',
@@ -3588,6 +3631,10 @@ export const messages = {
     'YouTube requires verification of the current session. Download is incomplete. Make sure the page plays normally and retry.',
   ],
   E1693: ['视频页面已切换，请重新选择视频。', 'The video page changed. Select the video again.'],
+  'youtube.taskOwnerNotReady': [
+    '视频信息尚未就绪，请刷新资源或重新打开下载面板后重试。',
+    'Video information is not ready. Refresh resources or reopen the download panel, then retry.',
+  ],
   E1694: [
     '所选视频或音轨已不可用，请重新选择。',
     'The selected video or audio track is no longer available. Select again.',
@@ -3878,6 +3925,13 @@ export const messages = {
     'Return to the video page after selecting a folder to start downloading',
   ],
   E1822: ['正在确认目录选择请求…', 'Confirming the folder selection request…'],
+  E1823: ['捕获已中断', 'Capture interrupted'],
+  E1824: ['请重新捕获媒体源', 'Capture media sources again'],
+  E1825: [
+    '后台已重新启动，无法确认上次捕获是否完整。原捕获信息仍保留，请重新捕获。',
+    'The background restarted, and the previous capture cannot be confirmed as complete. Its original capture data is retained. Capture again.',
+  ],
+  E1826: ['重新捕获', 'Capture again'],
   'language.label': ['语言', 'Language'],
   'language.current.zh': [
     '当前语言：中文；切换为英文',
@@ -3944,6 +3998,166 @@ export const messages = {
     '正在尝试其他格式（{current}/{total}）。',
     'Trying another format ({current}/{total}).',
   ],
+  'resources.showAll': [
+    '显示全部资源（辅助阅读／页面查找）',
+    'Show all resources (accessible reading / page find)',
+  ],
+  'resources.windowed': ['恢复按可见区域渲染', 'Render the visible area only'],
+  'merge.retryCancel': ['重试取消', 'Retry cancellation'],
+  'merge.savePrompt': [
+    '如果出现系统保存窗口，请选择保存位置或点“取消”。',
+    'If a save dialog opens, choose a location or click Cancel.',
+  ],
+  'merge.cancelPrompt': [
+    '如果系统保存窗口仍打开，请在窗口中点“取消”。',
+    'If the save dialog is still open, click Cancel there.',
+  ],
+  'merge.retryPrompt': [
+    '尚未确认停止。如果系统保存窗口仍打开，请先在窗口中点“取消”，再点“重试取消”。',
+    'Stopping is unconfirmed. If the save dialog is still open, click Cancel there, then Retry cancellation here.',
+  ],
+  'merge.checkDownloads': ['请核对下载', 'Check downloads'],
+  'merge.checkingPublications': [
+    '正在核对保存记录，暂时无法操作。请稍后重试。',
+    'Save records are being checked. Please try again shortly.',
+  ],
+  'merge.publicationConflict': [
+    '保存记录冲突，请先查看 Chrome 下载记录和保存文件夹，避免重复下载。',
+    'Save records conflict. Check Chrome downloads and the destination folder before downloading again.',
+  ],
+  'merge.downloadRegistrationFailed': [
+    '扩展未能登记保存任务，尚未向 Chrome 发送下载请求。',
+    'The extension could not register the save task. No download request was sent to Chrome.',
+  ],
+  'merge.browserDownloadRejected': [
+    'Chrome 未接受保存请求，尚未创建下载条目。',
+    'Chrome rejected the save request before creating a download.',
+  ],
+  'merge.browserDownloadInterrupted': [
+    'Chrome 已接收保存请求，但下载中断。',
+    'Chrome accepted the save request, but the download was interrupted.',
+  ],
+  'merge.browserFileFailed': [
+    'Chrome 报告文件操作失败，未提供更具体的原因。',
+    'Chrome reported a file operation failure without a more specific cause.',
+  ],
+  'merge.browserFileTooShort': [
+    'Chrome 报告下载文件比预期短。',
+    'Chrome reported that the downloaded file was shorter than expected.',
+  ],
+  'merge.browserFileHashMismatch': [
+    'Chrome 报告下载文件的校验值与预期不符。',
+    'Chrome reported a mismatch in the downloaded file’s hash.',
+  ],
+  'merge.browserFileSameAsSource': [
+    'Chrome 报告保存目标与源文件相同，请另选文件名或目录。',
+    'Chrome reported that the destination matched the source file. Choose a different name or folder.',
+  ],
+  'merge.browserNetworkFailed': [
+    'Chrome 报告保存时发生网络错误。',
+    'Chrome reported a network error during the download.',
+  ],
+  'merge.browserNetworkTimeout': [
+    'Chrome 报告保存时网络请求超时。',
+    'Chrome reported a network timeout during the download.',
+  ],
+  'merge.browserNetworkDisconnected': [
+    'Chrome 报告保存时网络连接已断开。',
+    'Chrome reported a lost network connection during the download.',
+  ],
+  'merge.browserNetworkServerDown': [
+    'Chrome 报告下载服务器不可用。',
+    'Chrome reported that the download server was unavailable.',
+  ],
+  'merge.browserNetworkInvalidRequest': [
+    'Chrome 报告下载请求无效。',
+    'Chrome reported an invalid download request.',
+  ],
+  'merge.browserServerFailed': [
+    'Chrome 报告下载服务器出错。',
+    'Chrome reported a download server error.',
+  ],
+  'merge.browserServerNoRange': [
+    'Chrome 报告下载服务器不支持分段请求。',
+    'Chrome reported that the server did not support range requests.',
+  ],
+  'merge.browserServerBadContent': [
+    'Chrome 报告服务器返回的下载内容无效。',
+    'Chrome reported invalid download content from the server.',
+  ],
+  'merge.browserServerUnauthorized': [
+    'Chrome 报告下载服务器要求身份验证。',
+    'Chrome reported that the download server required authentication.',
+  ],
+  'merge.browserServerCertProblem': [
+    'Chrome 报告下载服务器的证书有问题。',
+    'Chrome reported a certificate problem with the download server.',
+  ],
+  'merge.browserServerForbidden': [
+    'Chrome 报告下载服务器拒绝了访问。',
+    'Chrome reported that the download server denied access.',
+  ],
+  'merge.browserServerUnreachable': [
+    'Chrome 报告无法连接下载服务器。',
+    'Chrome could not reach the download server.',
+  ],
+  'merge.browserServerContentLengthMismatch': [
+    'Chrome 报告下载内容与服务器声明的长度不符。',
+    'Chrome reported that the download size differed from the server’s declared length.',
+  ],
+  'merge.browserServerCrossOriginRedirect': [
+    'Chrome 报告下载因跨站重定向而中断。',
+    'Chrome reported that a cross-origin redirect interrupted the download.',
+  ],
+  'merge.videoSavedOnly': [
+    '视频已保存，音频未确认保存。重新分轨会再次导出两条轨道，请先检查下载记录。',
+    'Video saved. Audio save unconfirmed. Check your downloads before exporting both tracks again.',
+  ],
+  'merge.audioSavedOnly': [
+    '音频已保存，视频未确认保存。重新分轨会再次导出两条轨道，请先检查下载记录。',
+    'Audio saved. Video save unconfirmed. Check your downloads before exporting both tracks again.',
+  ],
+  'merge.browserUserCanceled': [
+    'Chrome 报告下载已取消。如果你没有取消，请检查保存路径中是否有与文件夹同名的文件，或换个位置重试。',
+    'Chrome reported that the download was canceled. If you did not cancel, check whether a file with the same name as a required folder blocks the save path, or try another location.',
+  ],
+  'merge.browserUserShutdown': [
+    'Chrome 报告浏览器关闭时下载中断。',
+    'Chrome reported that browser shutdown interrupted the download.',
+  ],
+  'merge.browserCrash': [
+    'Chrome 报告下载因崩溃而中断。',
+    'Chrome reported that a crash interrupted the download.',
+  ],
+  'merge.browserFileAccessDenied': [
+    'Chrome 无权写入当前下载位置。',
+    'Chrome could not write to the current download location.',
+  ],
+  'merge.browserFileNoSpace': [
+    'Chrome 报告下载位置的存储空间不足。',
+    'Chrome reported that the download location ran out of space.',
+  ],
+  'merge.browserFileNameTooLong': ['Chrome 报告输出文件名过长。', 'Chrome reported that the output filename is too long.'],
+  'merge.browserFileTooLarge': ['Chrome 报告输出文件过大。', 'Chrome reported that the output file is too large.'],
+  'merge.browserFileTransientError': [
+    'Chrome 报告暂时的文件写入错误。',
+    'Chrome reported a temporary file write error.',
+  ],
+  'merge.browserFileBlocked': ['Chrome 阻止了该文件的下载。', 'Chrome blocked the download of this file.'],
+  'merge.browserFileVirusInfected': [
+    'Chrome 报告安全软件拦截了下载。',
+    'Chrome reported that security software blocked the download.',
+  ],
+  'merge.browserFileSecurityCheckFailed': [
+    'Chrome 未能完成文件安全检查。',
+    'Chrome could not complete the file security check.',
+  ],
+  // Generic notices must follow the specific templates they can also match.
+  E0102: ['正在准备{p1}', 'Preparing {p1}…'],
+  E0104: ['选择{p1}内容', 'Choose {p1} content'],
+  E0247: ['常规下载失败{p1}', 'Regular download failed{p1}'],
+  E1399: ['无法安全合并：{p1}', 'Cannot combine safely: {p1}'],
+  E1499: ['MP4 {p1} box 尺寸无效。', 'Invalid MP4 {p1} box size.'],
 } as const;
 
 export type MessageKey = keyof typeof messages;

@@ -25,6 +25,12 @@ function asciiDirectorySegment(value: string, fallback: string): string {
     .replace(/[^a-z0-9]+/gu, '-')
     .replace(/^-+|-+$/gu, '')
     .slice(0, 80);
+  // Repair only application-generated host labels, never user-supplied paths.
+  // The ASCII normalization above removes dots, so an exact device name is
+  // the only reserved-name shape that can remain here.
+  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/u.test(normalized)) {
+    return `${normalized}-site`;
+  }
   return normalized || fallback;
 }
 

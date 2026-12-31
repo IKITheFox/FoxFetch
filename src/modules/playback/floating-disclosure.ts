@@ -45,23 +45,81 @@ export class FloatingDisclosureAnimator {
     }
     body.style.height = `${from}px`;
     body.style.overflow = 'clip';
-    const animation = body.animate([{ height: `${from}px` }, { height: `${to}px` }], {
-      duration: 320,
-      easing: 'cubic-bezier(.22, 1.12, .36, 1)',
-      fill: 'forwards',
-    });
-    const finish = () => {
+    let animation: Animation;
+    try {
+      animation = body.animate([{ height: `${from}px` }, { height: `${to}px` }], {
+        duration: 320,
+        easing: 'cubic-bezier(.22, 1.12, .36, 1)',
+        fill: 'forwards',
+      });
+    } catch (error) {
+      // No Animation owner exists yet. Settle the intended native details
+      // state so temporary height/clip cannot survive an acquisition failure.
+      try {
+        settle();
+      } catch (settlementError) {
+        throw new AggregateError(
+          [error, settlementError],
+          'Disclosure creation and settlement failed',
+          { cause: settlementError },
+        );
+      }
+      throw error;
+    }
+    const finish = (cancelAnimation = true) => {
       if (this.running.get(details)?.animation !== animation) return;
       this.running.delete(details);
-      settle();
-      animation.cancel();
+      const errors: unknown[] = [];
+      try {
+        settle();
+      } catch (error) {
+        errors.push(error);
+      }
+      if (cancelAnimation)
+        try {
+          animation.cancel();
+        } catch (error) {
+          errors.push(error);
+        }
+      if (errors.length === 1) throw errors[0];
+      if (errors.length) throw new AggregateError(errors, 'Disclosure settlement failed');
     };
     this.running.set(details, { animation, finish });
-    void animation.finished.then(finish, () => undefined);
-    this.onLayout();
+    // An external cancel rejects finished but must still clear temporary
+    // geometry. Old cancellation callbacks cannot settle a newer animation.
+    // The rejected animation has already been released; do not cancel it twice.
+    try {
+      void animation.finished.then(
+        () => finish(),
+        () => finish(false),
+      );
+      this.onLayout();
+    } catch (error) {
+      // Acquisition already succeeded, so a subscription or initial-layout
+      // failure must retire its owner before the synchronous error escapes.
+      try {
+        finish();
+      } catch (settlementError) {
+        throw new AggregateError(
+          [error, settlementError],
+          'Disclosure initialization and settlement failed',
+          { cause: settlementError },
+        );
+      }
+      throw error;
+    }
   }
 
   finish(): void {
-    for (const { finish } of [...this.running.values()]) finish();
+    const errors: unknown[] = [];
+    for (const { finish } of [...this.running.values()]) {
+      try {
+        finish();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length) throw new AggregateError(errors, 'Disclosure cleanup failed');
   }
 }

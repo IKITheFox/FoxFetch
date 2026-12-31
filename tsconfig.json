@@ -9,5 +9,13 @@
     "noImplicitOverride": true,
     "useUnknownInCatchVariables": true,
     "forceConsistentCasingInFileNames": true
-  }
+  },
+  "exclude": [
+    "**/node_modules/**",
+    ".output/**",
+    ".test-storage/**",
+    "output/**",
+    "coverage/**",
+    "playwright-report/**"
+  ]
 }

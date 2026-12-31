@@ -86,16 +86,22 @@ export async function fetchSabrResponse(
     ]);
     let status = 0;
     let permission: SabrNetworkEvent['permission'];
-    const emit = (phase: SabrNetworkEvent['phase'], code?: string) =>
-      options.onEvent?.({
-        request: options.request,
-        attempt,
-        phase,
-        elapsedMs: Math.max(0, Date.now() - started),
-        ...(status ? { status } : {}),
-        ...(code ? { code } : {}),
-        ...(permission ? { permission } : {}),
-      });
+    const emit = (phase: SabrNetworkEvent['phase'], code?: string) => {
+      try {
+        options.onEvent?.({
+          request: options.request,
+          attempt,
+          phase,
+          elapsedMs: Math.max(0, Date.now() - started),
+          ...(status ? { status } : {}),
+          ...(code ? { code } : {}),
+          ...(permission ? { permission } : {}),
+        });
+      } catch {
+        // Synchronous diagnostics cannot bypass cleanup, retry or sanitized errors.
+        // Do not log their potentially private cause or await diagnostic callbacks.
+      }
+    };
     const failureCode = () =>
       options.signal.aborted || init.signal?.aborted
         ? 'SABR_ABORTED'
@@ -160,26 +166,49 @@ export async function fetchSabrResponse(
     }
     emit('response');
     const reader = response.body.getReader();
+    let finished = false;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      reader.releaseLock();
+    };
     return new Response(
       new ReadableStream<Uint8Array>({
         async pull(controller) {
           try {
             signal.throwIfAborted();
             const item = await reader.read();
+            // Consumer cancellation also resolves an outstanding read as done.
+            if (finished) return;
+            signal.throwIfAborted();
             if (item.done) {
-              reader.releaseLock();
+              finished = true;
+              release();
               controller.close();
             } else controller.enqueue(item.value);
           } catch {
+            if (finished) return;
+            finished = true;
             const cause = failureCode();
             const code = cause === 'SABR_NETWORK_FAILED' ? 'SABR_BODY_INTERRUPTED' : cause;
-            emit('body', code);
-            await reader.cancel().catch(() => undefined);
+            try {
+              await reader.cancel().catch(() => undefined);
+            } finally {
+              release();
+            }
             controller.error(new Error(code));
+            // Diagnostics cannot prevent releasing the owned reader or change the public error.
+            emit('body', code);
           }
         },
-        cancel(reason) {
-          return reader.cancel(reason);
+        async cancel(reason) {
+          finished = true;
+          try {
+            await reader.cancel(reason);
+          } finally {
+            release();
+          }
         },
       }),
       { status, headers: response.headers },

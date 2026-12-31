@@ -1,10 +1,36 @@
 import type {
   MergeConfigurationDiagnostic,
-  MergeVideoConfigurationDiagnostic,
+  MergeDiagnosticStage,
   MergeNetworkDiagnostic,
   MergePacketTimelineDiagnostic,
   MergeSourceTimelineDiagnostic,
+  MergeVideoConfigurationDiagnostic,
 } from '../merge/types';
+
+const MERGE_STAGE_LABELS = {
+  storage: '正在检查临时存储',
+  'source-selection': '正在选择媒体来源',
+  'source-headers': '正在连接媒体来源',
+  'source-body': '正在读取媒体',
+  'media-metadata': '正在读取视频信息',
+  'decoder-config': '正在检查编码配置',
+  staging: '正在暂存媒体',
+  'local-media-preparation': '正在检查本地媒体轨道…',
+  muxing: '正在合并媒体',
+  'dv-restore': '正在保留杜比视界配置',
+  'verify-video': '正在校验视频',
+  'verify-audio': '正在校验音频',
+  'verify-output': '正在检查生成的文件',
+  saving: '正在保存文件',
+} satisfies Record<MergeDiagnosticStage, string>;
+
+export function isPublicMergeDiagnosticStage(value: unknown): value is MergeDiagnosticStage {
+  return typeof value === 'string' && Object.hasOwn(MERGE_STAGE_LABELS, value);
+}
+
+export function publicMergeDiagnosticStageLabel(value: unknown): string | undefined {
+  return isPublicMergeDiagnosticStage(value) ? MERGE_STAGE_LABELS[value] : undefined;
+}
 
 const SOURCE_TIMELINE_ISSUES = [
   'invalid-box',

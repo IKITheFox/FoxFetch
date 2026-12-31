@@ -23,10 +23,17 @@ export function bootstrapMseCaptureMainWorld(
       ? options.retryDelaysMs
       : DEFAULT_RETRY_DELAYS_MS;
   const initial = install();
-  if (initial.health !== 'unsupported' || retryWindowMs === 0) return initial;
+  if (initial.health !== 'unsupported' || !Number.isFinite(retryWindowMs) || retryWindowMs === 0)
+    return initial;
 
   const startedAt = Date.now();
+  const startedMono = performance.now();
+  // A backwards wall-clock adjustment must not extend the retry window.
+  // Keep wall time as well so sleep can expire a suspended document's timer.
+  const remainingMs = () =>
+    retryWindowMs - Math.max(Date.now() - startedAt, performance.now() - startedMono);
   let settled = false;
+  let installing = false;
   let retryIndex = 0;
   let timerId: number | undefined;
 
@@ -40,8 +47,8 @@ export function bootstrapMseCaptureMainWorld(
   };
 
   const schedule = (): void => {
-    const remaining = retryWindowMs - (Date.now() - startedAt);
-    if (remaining <= 0) {
+    const remaining = remainingMs();
+    if (!Number.isFinite(remaining) || remaining <= 0) {
       cleanup();
       return;
     }
@@ -51,15 +58,26 @@ export function bootstrapMseCaptureMainWorld(
   };
 
   function attempt(): void {
-    if (settled) return;
+    if (settled || installing) return;
+    installing = true;
     if (timerId != null) window.clearTimeout(timerId);
     timerId = undefined;
-    const result = install();
-    if (result.health !== 'unsupported' || Date.now() - startedAt >= retryWindowMs) {
+    try {
+      const remaining = remainingMs();
+      if (!Number.isFinite(remaining) || remaining <= 0 || install().health !== 'unsupported') {
+        cleanup();
+        return;
+      }
+      schedule();
+    } catch {
+      // This callback runs after the synchronous caller has returned. A
+      // page-world getter/setup failure must not leave retry listeners alive
+      // or escape as an uncaught page error. Keep the initial unsupported
+      // result; an explicit later capture may try installation independently.
       cleanup();
-      return;
+    } finally {
+      installing = false;
     }
-    schedule();
   }
 
   document.addEventListener('DOMContentLoaded', attempt);

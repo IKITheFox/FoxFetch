@@ -38,7 +38,9 @@ function toNetworkObservation(
     documentId: observation.documentId,
     frameId: observation.frameId,
     resourceType: observation.resourceType ?? 'media',
+    ...(observation.method ? { method: observation.method } : {}),
     ...(observation.mime ? { mime: observation.mime } : {}),
+    ...(observation.sniffedKind ? { sniffedKind: observation.sniffedKind } : {}),
     status: observation.status ?? 200,
     ...(observation.size == null ? {} : { size: observation.size }),
     time: observation.observedAt,
@@ -87,7 +89,9 @@ export function resolveCaptureSessionMedia(
   // currently adopted document are eligible: signed URLs from the retired document may still
   // be present in the bounded history, but must never win a later pairing decision.
   const currentDocumentObservations = session.documentId
-    ? session.observations.filter((observation) => observation.documentId === session.documentId)
+    ? session.observations.filter((observation) =>
+        observation.documentId === session.documentId && observation.trackProbePending !== true,
+      )
     : [];
   const candidates = resolveNetworkMediaCandidates(
     currentDocumentObservations.map(toNetworkObservation),
@@ -116,6 +120,7 @@ export function resolveCaptureSessionMedia(
       (candidate) =>
         candidate.role === 'track' &&
         candidate.confidence === 'high' &&
+        candidate.methods.includes('GET') &&
         (candidate.kind === 'video' || candidate.kind === 'audio') &&
         (context.expectedKind == null || candidate.kind === context.expectedKind),
     );

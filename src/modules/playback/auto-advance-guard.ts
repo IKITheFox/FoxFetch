@@ -175,7 +175,9 @@ export class AutoAdvanceGuard {
     // Sites sometimes restore the autoplay attribute while updating their
     // player. Keep it suppressed, but do not pause from currentTime alone:
     // doing so can prevent the final media segment from ever being requested.
-    if (this.state === 'armed') this.binding.element.autoplay = false;
+    if (this.state === 'armed' || this.state === 'terminal-lock') {
+      this.binding.element.autoplay = false;
+    }
   };
 }
 

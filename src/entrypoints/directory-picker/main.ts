@@ -8,13 +8,15 @@ import {
 import type { ApiResponse, MergeDirectoryPickerContext, MergeDockView } from '../../shared/types';
 import { startDirectoryPickerTheme } from './theme';
 import { installStaticTextSelectionGuard } from '../../modules/ui/static-text-selection';
+import { assertActiveMergeDirectoryPickerSession } from '../../modules/jobs/directory-picker-session';
 import { getLastVideoDirectory } from '../../modules/jobs/path-policy';
+import { readNativeSessionKey } from '../../modules/storage/session-budget';
 
 const disposeStaticTextSelection = installStaticTextSelectionGuard(document);
 window.addEventListener('pagehide', disposeStaticTextSelection, { once: true });
 
-void startDirectoryPickerTheme().then((dispose) => {
-  window.addEventListener('pagehide', dispose, { once: true });
+void startDirectoryPickerTheme().catch(() => {
+  console.warn('FoxFetch directory appearance could not be initialized.');
 });
 
 interface DirectoryPickerOptions {
@@ -33,6 +35,15 @@ let platform = 'web';
 let handleId = `merge-${platform}`;
 const pendingHandleId = `pending-${sessionId}`;
 const store = new ExtensionDirectoryHandleStore();
+let closing = false;
+window.addEventListener(
+  'pagehide',
+  () => {
+    closing = true;
+    void store.close().catch(() => undefined);
+  },
+  { once: true },
+);
 
 function element<T extends HTMLElement>(id: string): T {
   const found = document.getElementById(id);
@@ -40,8 +51,13 @@ function element<T extends HTMLElement>(id: string): T {
   return found as T;
 }
 
-async function cancelAndClose(): Promise<void> {
-  await send<null>({ type: 'CANCEL_MERGE_DIRECTORY_PICKER', sessionId }).catch(() => undefined);
+function cancelAndClose(): void {
+  if (closing) return;
+  closing = true;
+  setActionPending(true);
+  // Dispatch once, but never make local close depend on a Worker acknowledgement.
+  // windows.onRemoved independently consumes this popup's broker ownership.
+  void send<null>({ type: 'CANCEL_MERGE_DIRECTORY_PICKER', sessionId }).catch(() => undefined);
   window.close();
 }
 
@@ -58,9 +74,10 @@ async function send<T>(message: unknown): Promise<T> {
 }
 
 async function restoreCurrentDirectory(): Promise<FileSystemDirectoryHandleLike | undefined> {
-  const last = await getLastVideoDirectory();
+  const last = await getLastVideoDirectory().catch(() => undefined);
+  if (closing || actionPending) return undefined;
   const current = await store.get(last?.handleId ?? handleId).catch(() => undefined);
-  if (!current) return undefined;
+  if (closing || actionPending || !current) return undefined;
   customPath.textContent = uiText('E0326', { p1: current.metadata.name });
   return current.handle;
 }
@@ -78,21 +95,27 @@ function setActionPending(pending: boolean): void {
 }
 
 void send<MergeDirectoryPickerContext>({ type: 'VERIFY_MERGE_DIRECTORY_PICKER', sessionId })
-  .then(async (context) => {
+  .then((context) => {
+    if (closing) return;
     platform = context.platform;
     handleId = context.current?.handleId ?? `merge-${platform}`;
     defaultPath.textContent = context.defaultPath;
-    currentHandle = await restoreCurrentDirectory();
     contextReady = true;
     setActionPending(false);
+    // The remembered directory is only a starting location. Its storage
+    // read must not gate a verified session or delay a user gesture.
+    void restoreCurrentDirectory().then((handle) => {
+      if (!closing && !actionPending) currentHandle = handle;
+    }).catch(() => undefined);
   })
   .catch((error: unknown) => {
+    if (closing) return;
     status.dataset.tone = 'error';
     status.textContent = error instanceof Error ? error.message : uiText('E0327');
   });
 
 choose.addEventListener('click', async () => {
-  if (!contextReady || actionPending) return;
+  if (closing || !contextReady || actionPending) return;
   const picker = (window as PickerWindow).showDirectoryPicker;
   if (!picker) {
     status.dataset.tone = 'error';
@@ -108,17 +131,36 @@ choose.addEventListener('click', async () => {
       mode: 'readwrite',
       startIn: (currentHandle as FileSystemHandle | undefined) ?? 'downloads',
     });
+    if (closing) return;
     const permission = await verifyDirectoryPermission(
       handle as unknown as FileSystemDirectoryHandleLike,
       { request: true },
     );
+    if (closing) return;
     if (permission !== 'granted') {
       throw new DOMException(uiText('E0330'), 'NotAllowedError');
     }
-    const record = await store.save(
+    const record = await store.saveStaged(
       pendingHandleId,
       handle as unknown as FileSystemDirectoryHandleLike,
+      async () => {
+        const popup = await chrome.tabs.getCurrent();
+        if (popup?.id == null || popup.windowId == null) {
+          throw new Error('目录选择会话与当前窗口不匹配');
+        }
+        await assertActiveMergeDirectoryPickerSession({ get: readNativeSessionKey }, sessionId, {
+          popupTabId: popup.id,
+          popupWindowId: popup.windowId,
+        });
+        if (closing) throw new DOMException('目录选择窗口已关闭。', 'AbortError');
+      },
     );
+    if (closing) {
+      await store
+        .removeStaged(pendingHandleId, { includeLegacyPending: true })
+        .catch(() => undefined);
+      return;
+    }
     try {
       await send<MergeDockView>({
         type: 'SET_MERGE_DIRECTORY_TARGET',
@@ -127,11 +169,15 @@ choose.addEventListener('click', async () => {
         directory: record.metadata,
       });
     } catch (error) {
-      await store.remove(pendingHandleId).catch(() => undefined);
+      await store
+        .removeStaged(pendingHandleId, { includeLegacyPending: true })
+        .catch(() => undefined);
       throw error;
     }
+    closing = true;
     window.close();
   } catch (error) {
+    if (closing) return;
     if (error instanceof DOMException && error.name === 'AbortError') {
       status.dataset.tone = '';
       status.textContent = uiText('E0331');
@@ -140,12 +186,12 @@ choose.addEventListener('click', async () => {
       status.textContent = error instanceof Error ? error.message : uiText('E0332');
     }
   } finally {
-    setActionPending(false);
+    if (!closing) setActionPending(false);
   }
 });
 
 element<HTMLButtonElement>('use-default').addEventListener('click', async () => {
-  if (!contextReady || actionPending) return;
+  if (closing || !contextReady || actionPending) return;
   setActionPending(true);
   status.dataset.tone = 'working';
   status.textContent = uiText('E0333');
@@ -155,12 +201,14 @@ element<HTMLButtonElement>('use-default').addEventListener('click', async () => 
       sessionId,
       mode: 'automatic',
     });
+    closing = true;
     window.close();
   } catch (error) {
+    if (closing) return;
     status.dataset.tone = 'error';
     status.textContent = error instanceof Error ? error.message : uiText('E0334');
   } finally {
-    setActionPending(false);
+    if (!closing) setActionPending(false);
   }
 });
 element<HTMLButtonElement>('close').addEventListener('click', () => {

@@ -58,6 +58,8 @@ export interface NetworkMediaObservation {
   mime?: string;
   /** Track type read from a validated container initialization segment. */
   sniffedKind?: 'video' | 'audio';
+  /** Raw request facts are retained, but are not yet eligible as download tracks. */
+  trackProbePending?: boolean;
   status: number;
   size?: number;
   time: number;

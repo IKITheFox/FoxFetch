@@ -24,9 +24,17 @@ export function rebaseSameMediaRouteState(
   pageUrl: string,
   pageTitle: string,
 ): TabMediaState {
-  const previousRouteKey = siteMediaRouteKey(state.pageUrl);
+  const routeKeys = new Map<string, string>();
+  const routeKeyFor = (url: string): string => {
+    const cached = routeKeys.get(url);
+    if (cached !== undefined) return cached;
+    const routeKey = siteMediaRouteKey(url);
+    routeKeys.set(url, routeKey);
+    return routeKey;
+  };
+  const previousRouteKey = routeKeyFor(state.pageUrl);
   const assets = state.assets.map((asset) =>
-    siteMediaRouteKey(asset.pageUrl) === previousRouteKey
+    routeKeyFor(asset.pageUrl) === previousRouteKey
       ? { ...asset, pageUrl, pageTitle }
       : asset,
   );
@@ -39,7 +47,7 @@ export function rebaseSameMediaRouteState(
       ? {
           activeMedia: {
             ...state.activeMedia,
-            routeKey: siteMediaRouteKey(pageUrl),
+            routeKey: routeKeyFor(pageUrl),
           },
         }
       : {}),
@@ -119,14 +127,16 @@ export function seedDocumentReplacementRouteGeneration(
 
 /**
  * Bind a committed state/snapshot to the current route generation without
- * erasing the pending Agent↔tabs pairing flags. Returns undefined when the
- * commit belongs to a route or epoch that has already been superseded.
+ * erasing live Agent↔tabs pairing flags. Only an independently confirmed
+ * same-document commit may retire an expired pairing window.
+ * Returns undefined when another route or epoch owns the marker.
  */
 export function bindRouteGenerationCommit(
   previous: RouteGenerationMarker | undefined,
   pageUrl: string,
   epoch: number,
   documentId?: string,
+  confirmedAt?: number,
 ): RouteGenerationMarker | undefined {
   if (!previous) return seedRouteGeneration(pageUrl, epoch, documentId);
   if (previous.routeKey !== siteMediaRouteKey(pageUrl) || previous.epoch !== epoch) {
@@ -135,11 +145,42 @@ export function bindRouteGenerationCommit(
   if (documentId && previous.documentId && previous.documentId !== documentId) {
     return undefined;
   }
-  return {
+  const committed = {
     ...previous,
     pageUrl,
     ...(documentId && !previous.documentId ? { documentId } : {}),
   };
+  if (
+    confirmedAt !== undefined &&
+    Number.isSafeInteger(confirmedAt) &&
+    confirmedAt >= 0 &&
+    documentId &&
+    previous.documentId === documentId &&
+    previous.pageUrl === pageUrl &&
+    !Object.hasOwn(previous, 'provisionalDocumentId')
+  ) {
+    const agentUntil = previous.awaitingAgentUntil;
+    if (
+      previous.awaitingAgent === true &&
+      typeof agentUntil === 'number' &&
+      Number.isSafeInteger(agentUntil) &&
+      agentUntil >= 0 &&
+      agentUntil < confirmedAt
+    ) {
+      // A current commit may be the first Agent state after the tabs-led
+      // window. Its durable, exact-document acknowledgement retires that half.
+      committed.awaitingAgent = false;
+      delete committed.awaitingAgentUntil;
+    }
+    if (committed.awaitingAgent !== false || Object.hasOwn(committed, 'awaitingAgentUntil'))
+      return committed;
+    for (const key of ['awaitingTabsUntil', 'awaitingTrailingTabsUntil'] as const) {
+      const deadline = previous[key];
+      if (deadline !== undefined && Number.isSafeInteger(deadline) && deadline < confirmedAt)
+        delete committed[key];
+    }
+  }
+  return committed;
 }
 
 /**
@@ -359,6 +400,10 @@ interface GenerationTaskFlight<T> {
   hasQueuedRefresh: boolean;
 }
 
+export function tabScanGeneration(navigation: number, media: number, documentId?: string): string {
+  return `${navigation}:${media}:${documentId ?? 'unbound'}`;
+}
+
 export interface GenerationAwareTaskQueueOptions {
   /** Bound work that can hang in an unresponsive subframe. */
   timeoutMs?: number;
@@ -416,6 +461,27 @@ export class GenerationAwareTaskQueue<T> {
 
   clear(): void {
     this.flight = undefined;
+  }
+
+  hasActiveFlight(generation?: number | string): boolean {
+    return this.activeFlight(generation) !== undefined;
+  }
+
+  activeFlight(generation?: number | string): Promise<T> | undefined {
+    const flight = this.flight;
+    if (flight && (generation === undefined || flight.generation === generation)) return flight.current;
+    return undefined;
+  }
+
+  promoteGeneration(
+    current: Promise<T>,
+    previous: number | string,
+    next: number | string,
+  ): boolean {
+    const flight = this.flight;
+    if (!flight || flight.current !== current || flight.generation !== previous) return false;
+    flight.generation = next;
+    return true;
   }
 
   private cleanAfter(promise: Promise<T>, flight: GenerationTaskFlight<T>): void {

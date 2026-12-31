@@ -3,6 +3,9 @@ import {
   extractIsoBmffDynamicRangeEvidence,
 } from './isobmff-dynamic-range';
 import { activeSampleDescriptions } from './sample-description';
+import { readMergeMetadata } from './metadata-read';
+import { checkMergeAborted } from './runtime-control';
+import { inheritBlobReadScope } from './blob-read-scope';
 
 interface IsoBox {
   type: string;
@@ -22,7 +25,12 @@ interface VideoSampleEntryLocation {
 }
 
 const MAX_TOP_LEVEL_BOXES = 4096;
+// Match the structural reader's box limit before materializing siblings.
+const MAX_DIRECT_CHILDREN = 10_000;
 const MAX_MOOV_BYTES = 64 * 1024 * 1024;
+// Match extractIsoBmffDynamicRangeEvidence's existing payload gate before
+// allocating output metadata, not only during the later output verification.
+const MAX_FTYP_PAYLOAD_BYTES = 1024 * 1024;
 const SUPPORTED_SOURCE_ENTRIES = new Set(['dvh1', 'dvhe', 'hvc1', 'hev1']);
 const SUPPORTED_OUTPUT_ENTRIES = new Set(['hvc1', 'hev1', 'dvh1', 'dvhe']);
 
@@ -92,6 +100,7 @@ function directChildren(bytes: Uint8Array, start: number, end: number): IsoBox[]
   const boxes: IsoBox[] = [];
   let offset = start;
   while (offset + 8 <= end) {
+    if (boxes.length >= MAX_DIRECT_CHILDREN) throw new Error('ISO-BMFF 子箱数量超出安全限制。');
     const box = parseBox(bytes, offset, end);
     if (!box) throw new Error('ISO-BMFF 子箱结构无效。');
     boxes.push(box);
@@ -161,13 +170,14 @@ function locateVideoSampleEntry(moovBytes: Uint8Array): VideoSampleEntryLocation
   };
 }
 
-async function topLevelBoxes(blob: Blob): Promise<IsoBox[]> {
+async function topLevelBoxes(blob: Blob, signal?: AbortSignal): Promise<IsoBox[]> {
+  checkMergeAborted(signal);
   const boxes: IsoBox[] = [];
   let offset = 0;
   while (offset + 8 <= blob.size) {
     if (boxes.length >= MAX_TOP_LEVEL_BOXES) throw new Error('ISO-BMFF 顶层箱数量超出安全限制。');
     const header = new Uint8Array(
-      await blob.slice(offset, Math.min(blob.size, offset + 16)).arrayBuffer(),
+      await readMergeMetadata(blob, offset, Math.min(blob.size, offset + 16), signal),
     );
     const size32 = uint32(header, 0);
     const type = ascii(header, 4, 4);
@@ -201,14 +211,19 @@ async function topLevelBoxes(blob: Blob): Promise<IsoBox[]> {
 
 async function readUniqueMoov(
   blob: Blob,
+  signal?: AbortSignal,
 ): Promise<{ box: IsoBox; bytes: Uint8Array; top: IsoBox[] }> {
-  const top = await topLevelBoxes(blob);
+  const top = await topLevelBoxes(blob, signal);
   const matches = top.filter((box) => box.type === 'moov');
   const box = matches[0];
   if (matches.length !== 1 || !box) throw new Error('ISO-BMFF 必须恰好包含一个 moov 箱。');
   const size = box.end - box.start;
   if (size > MAX_MOOV_BYTES) throw new Error('ISO-BMFF moov 箱超出安全限制。');
-  return { box, bytes: new Uint8Array(await blob.slice(box.start, box.end).arrayBuffer()), top };
+  return {
+    box,
+    bytes: new Uint8Array(await readMergeMetadata(blob, box.start, box.end, signal)),
+    top,
+  };
 }
 
 interface FileTypeBox {
@@ -218,11 +233,18 @@ interface FileTypeBox {
   compatibleBrands: Array<{ brand: string; offset: number }>;
 }
 
-async function readUniqueFileType(blob: Blob, top: readonly IsoBox[]): Promise<FileTypeBox> {
+async function readUniqueFileType(
+  blob: Blob,
+  top: readonly IsoBox[],
+  signal?: AbortSignal,
+): Promise<FileTypeBox> {
   const matches = top.filter((box) => box.type === 'ftyp');
   const box = matches[0];
   if (matches.length !== 1 || !box) throw new Error('ISO-BMFF 必须恰好包含一个 ftyp 箱。');
-  const bytes = new Uint8Array(await blob.slice(box.start, box.end).arrayBuffer());
+  if (box.end - box.payloadStart > MAX_FTYP_PAYLOAD_BYTES) {
+    throw new Error('ISO-BMFF ftyp 箱超出安全限制。');
+  }
+  const bytes = new Uint8Array(await readMergeMetadata(blob, box.start, box.end, signal));
   const relative = parseBox(bytes, 0, bytes.byteLength);
   if (
     !relative ||
@@ -254,14 +276,15 @@ function isDolbyVisionBrand(brand: string): boolean {
  * there is no spare compatible-brand slot the operation fails closed.
  */
 function patchDolbyVisionFileType(source: FileTypeBox, output: FileTypeBox): Uint8Array {
-  const requiredBrands = [source.majorBrand, ...source.compatibleBrands.map(({ brand }) => brand)]
-    .filter(isDolbyVisionBrand)
-    .filter((brand, index, all) => all.indexOf(brand) === index);
-  const existingBrands = new Set([
-    output.majorBrand,
-    ...output.compatibleBrands.map(({ brand }) => brand),
-  ]);
-  const missing = requiredBrands.filter((brand) => !existingBrands.has(brand));
+  // Set iteration keeps source order, including the major brand first.
+  const requiredBrands = new Set<string>();
+  if (isDolbyVisionBrand(source.majorBrand)) requiredBrands.add(source.majorBrand);
+  for (const { brand } of source.compatibleBrands) {
+    if (isDolbyVisionBrand(brand)) requiredBrands.add(brand);
+  }
+  requiredBrands.delete(output.majorBrand);
+  for (const { brand } of output.compatibleBrands) requiredBrands.delete(brand);
+  const missing = [...requiredBrands];
   if (missing.length === 0) return output.bytes;
 
   const replaceable = output.compatibleBrands.filter(
@@ -303,19 +326,22 @@ function writeBoxSize(bytes: Uint8Array, box: IsoBox, size: number): void {
 export async function transplantDolbyVisionSampleEntry(
   sourceVideo: Blob,
   muxedOutput: Blob,
+  signal?: AbortSignal,
 ): Promise<Blob> {
   const support = assessDolbyVisionPassthroughSource(
-    await extractIsoBmffDynamicRangeEvidence(sourceVideo),
+    await extractIsoBmffDynamicRangeEvidence(sourceVideo, signal),
   );
+  checkMergeAborted(signal);
   if (!support.supported) throw new Error(support.reason);
   const [source, output] = await Promise.all([
-    readUniqueMoov(sourceVideo),
-    readUniqueMoov(muxedOutput),
+    readUniqueMoov(sourceVideo, signal),
+    readUniqueMoov(muxedOutput, signal),
   ]);
   const [sourceFileType, outputFileType] = await Promise.all([
-    readUniqueFileType(sourceVideo, source.top),
-    readUniqueFileType(muxedOutput, output.top),
+    readUniqueFileType(sourceVideo, source.top, signal),
+    readUniqueFileType(muxedOutput, output.top, signal),
   ]);
+  checkMergeAborted(signal);
   const mdats = output.top.filter((box) => box.type === 'mdat');
   if (
     mdats.length === 0 ||
@@ -355,14 +381,17 @@ export async function transplantDolbyVisionSampleEntry(
 
   const patchedFileType = patchDolbyVisionFileType(sourceFileType, outputFileType);
 
-  return new Blob(
-    [
-      muxedOutput.slice(0, outputFileType.box.start),
-      patchedFileType.buffer as ArrayBuffer,
-      muxedOutput.slice(outputFileType.box.end, output.box.start),
-      patchedMoov.buffer as ArrayBuffer,
-    ],
-    { type: 'video/mp4' },
+  return inheritBlobReadScope(
+    new Blob(
+      [
+        muxedOutput.slice(0, outputFileType.box.start),
+        patchedFileType.buffer as ArrayBuffer,
+        muxedOutput.slice(outputFileType.box.end, output.box.start),
+        patchedMoov.buffer as ArrayBuffer,
+      ],
+      { type: 'video/mp4' },
+    ),
+    muxedOutput,
   );
 }
 
@@ -370,12 +399,16 @@ export async function transplantDolbyVisionSampleEntry(
  * Gate the DV compatibility view independently of callers. Generic HEVC alone
  * never becomes Dolby Vision merely because its fourCC is supported.
  */
-export async function createDolbyVisionHevcCompatibilityView(sourceVideo: Blob): Promise<Blob> {
+export async function createDolbyVisionHevcCompatibilityView(
+  sourceVideo: Blob,
+  signal?: AbortSignal,
+): Promise<Blob> {
   const support = assessDolbyVisionPassthroughSource(
-    await extractIsoBmffDynamicRangeEvidence(sourceVideo),
+    await extractIsoBmffDynamicRangeEvidence(sourceVideo, signal),
   );
+  checkMergeAborted(signal);
   if (!support.supported) throw new Error(support.reason);
-  return createHevcSampleDescriptionView(sourceVideo);
+  return createHevcSampleDescriptionView(sourceVideo, signal);
 }
 
 /**
@@ -385,8 +418,12 @@ export async function createDolbyVisionHevcCompatibilityView(sourceVideo: Blob):
  * No mdat/chunk offsets, parameter-set bytes or original source bytes change.
  * Multiple active/unknown descriptions fail closed in locateVideoSampleEntry.
  */
-export async function createHevcSampleDescriptionView(sourceVideo: Blob): Promise<Blob> {
-  const source = await readUniqueMoov(sourceVideo);
+export async function createHevcSampleDescriptionView(
+  sourceVideo: Blob,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const source = await readUniqueMoov(sourceVideo, signal);
+  checkMergeAborted(signal);
   const location = locateVideoSampleEntry(source.bytes);
   if (!SUPPORTED_SOURCE_ENTRIES.has(location.entry.type)) {
     throw new Error('来源视频样本项不是受支持的 HEVC Dolby Vision 类型。');
@@ -404,13 +441,16 @@ export async function createHevcSampleDescriptionView(sourceVideo: Blob): Promis
   if (location.entryCount === 1) {
     if (compatibleType === location.entry.type) return sourceVideo;
     const typeOffset = source.box.start + location.entry.start + 4;
-    return new Blob(
-      [
-        sourceVideo.slice(0, typeOffset),
-        new TextEncoder().encode(compatibleType),
-        sourceVideo.slice(typeOffset + 4),
-      ],
-      { type: sourceVideo.type || 'video/mp4' },
+    return inheritBlobReadScope(
+      new Blob(
+        [
+          sourceVideo.slice(0, typeOffset),
+          new TextEncoder().encode(compatibleType),
+          sourceVideo.slice(typeOffset + 4),
+        ],
+        { type: sourceVideo.type || 'video/mp4' },
+      ),
+      sourceVideo,
     );
   }
   if (!location.stsc) throw new Error('多个视频样本项缺少明确的 stsc 引用。');
@@ -431,8 +471,11 @@ export async function createHevcSampleDescriptionView(sourceVideo: Blob): Promis
   const count = uint32(source.bytes, location.stsc.payloadStart + 4)!;
   for (let index = 0; index < count; index += 1)
     view.setUint32(location.stsc.payloadStart + 16 + index * 12, 1);
-  return new Blob(
-    [sourceVideo.slice(0, source.box.start), patched.buffer, sourceVideo.slice(source.box.end)],
-    { type: sourceVideo.type || 'video/mp4' },
+  return inheritBlobReadScope(
+    new Blob(
+      [sourceVideo.slice(0, source.box.start), patched.buffer, sourceVideo.slice(source.box.end)],
+      { type: sourceVideo.type || 'video/mp4' },
+    ),
+    sourceVideo,
   );
 }

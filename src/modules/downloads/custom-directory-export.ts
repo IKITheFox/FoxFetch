@@ -1,6 +1,7 @@
 import {
   ExtensionDirectoryHandleStore,
   writeVerifiedBlobToDirectory,
+  type DirectoryNativeWriteAdmission,
   type StoredDirectoryHandle,
   type WrittenDirectoryFile,
 } from './directory-handle-store';
@@ -18,11 +19,18 @@ export async function exportBlobToStoredDirectory(
   filename: string,
   blob: Blob,
   expectedSize: number,
-  lookup: DirectoryHandleLookup = new ExtensionDirectoryHandleStore(),
+  lookup?: DirectoryHandleLookup,
+  options: { beforeNativeWrite?: DirectoryNativeWriteAdmission } = {},
 ): Promise<WrittenDirectoryFile> {
-  const record = await lookup.get(handleId);
+  const { beforeNativeWrite } = options;
+  const record = lookup
+    ? await lookup.get(handleId)
+    : await new ExtensionDirectoryHandleStore().get(handleId, { closeAfterRead: true });
   if (!record) {
     throw new DOMException('自定义目录已失效，请点击保存位置重新选择。', 'NotFoundError');
   }
-  return writeVerifiedBlobToDirectory(record.handle, filename, blob, expectedSize);
+  return writeVerifiedBlobToDirectory(record.handle, filename, blob, expectedSize, {
+    verifyBytes: true,
+    ...(beforeNativeWrite && { beforeNativeWrite }),
+  });
 }

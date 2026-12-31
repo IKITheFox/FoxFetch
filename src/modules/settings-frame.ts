@@ -1,4 +1,21 @@
 import { t as uiText } from '../shared/i18n';
+// Failed retirement remains owned even when initialization returned no handle.
+// Do not acquire another frame until native releases have actually succeeded.
+const failedDisposals = new Set<() => void>();
+let retryingDisposals = false;
+function retryFailedDisposals() {
+  if (retryingDisposals) throw new Error('Settings frame cleanup is in progress');
+  retryingDisposals = true;
+  const errors: unknown[] = [];
+  try {
+    for (const dispose of [...failedDisposals]) {
+      try { dispose(); } catch (error) { errors.push(error); }
+    }
+  } finally {
+    retryingDisposals = false;
+  }
+  if (errors.length) throw new AggregateError(errors, 'Settings frame cleanup must finish before reopening');
+}
 /** Only control messages cross the frame boundary; preferences stay in the extension frame. */
 export async function mountSettingsFrame(
   container: HTMLElement,
@@ -10,6 +27,7 @@ export async function mountSettingsFrame(
     onDrag?: (dx: number, dy: number) => void;
   },
 ) {
+  retryFailedDisposals();
   const root = container.attachShadow({ mode: 'closed' });
   const frame = document.createElement('iframe');
   frame.title = uiText('E0399');
@@ -28,14 +46,50 @@ export async function mountSettingsFrame(
     resolveReady = resolve;
     rejectReady = reject;
   });
+  // A host can be destroyed between mount() returning and attaching its ready
+  // handler. Preserve rejection for callers without an unhandled-rejection gap.
+  void ready.catch(() => undefined);
+  let disposed = false;
   const timer = setTimeout(() => rejectReady(new Error(uiText('E1555'))), 10000);
+  const releases: Array<() => void> = [
+    () => container.remove(),
+    () => {
+      clearTimeout(timer);
+      rejectReady(new DOMException('Settings frame disposed before readiness', 'AbortError'));
+    },
+  ];
+  let releasing = false;
+  const dispose = () => {
+    if (releasing) throw new Error('Settings frame cleanup is in progress');
+    disposed = true;
+    releasing = true;
+    failedDisposals.add(dispose);
+    const errors: unknown[] = [];
+    // Retain only failed releases for an explicit retry. One failing native
+    // removal must not skip the other listener, timer or owned container.
+    try {
+      for (const release of releases.splice(0).reverse()) {
+        try { release(); } catch (error) { releases.push(release); errors.push(error); }
+      }
+    } finally {
+      releasing = false;
+      if (!releases.length) failedDisposals.delete(dispose);
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length) throw new AggregateError(errors, 'Settings frame cleanup failed');
+  };
   const listener = (event: MessageEvent) => {
+    if (disposed) return;
     if (
       event.source !== frame.contentWindow ||
       event.origin !== new URL(chrome.runtime.getURL('/')).origin
     )
       return;
     const message = event.data;
+    if (message?.type === 'FOXF_SETTINGS_FAILED') {
+      clearTimeout(timer);
+      rejectReady(new Error(uiText('E1555')));
+    }
     if (message?.type === 'FOXF_SETTINGS_READY') {
       clearTimeout(timer);
       resolveReady();
@@ -51,26 +105,31 @@ export async function mountSettingsFrame(
         Math.max(-2000, Math.min(2000, message.dy)),
       );
   };
-  window.addEventListener('message', listener);
   const escape = (event: KeyboardEvent) => {
-    if (event.key !== 'Escape' || event.defaultPrevented) return;
+    if (disposed || event.key !== 'Escape' || event.defaultPrevented) return;
     event.preventDefault();
     frame.contentWindow?.postMessage({ type: 'FOXF_SETTINGS_CLOSE' }, new URL(url).origin);
   };
-  window.addEventListener('keydown', escape);
-  root.append(frame);
+  try {
+    // Register release first: an API can partially register and then throw.
+    releases.push(() => window.removeEventListener('message', listener));
+    window.addEventListener('message', listener);
+    releases.push(() => window.removeEventListener('keydown', escape));
+    window.addEventListener('keydown', escape);
+    root.append(frame);
+  } catch (error) {
+    try { dispose(); } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], 'Settings frame initialization and cleanup failed', { cause: cleanupError });
+    }
+    throw error;
+  }
   return {
     ready,
     section: () =>
-      frame.contentWindow?.postMessage({ type: 'FOXF_SETTINGS_PERMISSIONS' }, new URL(url).origin),
+      !disposed && frame.contentWindow?.postMessage({ type: 'FOXF_SETTINGS_PERMISSIONS' }, new URL(url).origin),
     close: () =>
-      frame.contentWindow?.postMessage({ type: 'FOXF_SETTINGS_CLOSE' }, new URL(url).origin),
-    dispose: () => {
-      clearTimeout(timer);
-      window.removeEventListener('message', listener);
-      window.removeEventListener('keydown', escape);
-      container.remove();
-    },
+      !disposed && frame.contentWindow?.postMessage({ type: 'FOXF_SETTINGS_CLOSE' }, new URL(url).origin),
+    dispose,
   };
 }
 
@@ -84,15 +143,23 @@ export function openLocalSettings(section?: 'permissions', fallback = false): Pr
   }
   if (opening) return opening;
   opening = (async () => {
+    retryFailedDisposals();
     const result = await chrome.runtime.sendMessage({ type: 'ISSUE_SETTINGS_FRAME' });
     if (!result?.ok) throw new Error(uiText('E1556'));
     const container = document.createElement('div');
     container.style.cssText =
       'position:fixed;z-index:2147483647;left:max(10px,calc(50% - 205px));top:5vh;width:min(410px,calc(100vw - 20px));height:85vh;border:1px solid #45454d;border-radius:20px;overflow:hidden;box-shadow:0 18px 60px #0006;background:#0b0c10';
-    document.body.append(container);
     const previousFocus = document.activeElement as HTMLElement | null;
+    const viewport = window.visualViewport;
+    let closed = false;
+    let releasing = false;
+    let frame: Awaited<ReturnType<typeof mountSettingsFrame>> | undefined;
+    const releases: Array<() => void> = [
+      () => previousFocus?.focus(),
+      () => container.remove(),
+    ];
     const clamp = (dx = 0, dy = 0) => {
-      const viewport = window.visualViewport;
+      if (closed) return;
       const width = viewport?.width ?? innerWidth;
       const height = viewport?.height ?? innerHeight;
       const left = viewport?.offsetLeft ?? 0;
@@ -106,28 +173,51 @@ export function openLocalSettings(section?: 'permissions', fallback = false): Pr
     };
     const resize = () => clamp();
     const close = () => {
-      window.removeEventListener('resize', resize);
-      window.visualViewport?.removeEventListener('resize', resize);
-      window.visualViewport?.removeEventListener('scroll', resize);
-      overlay?.dispose();
-      overlay = undefined;
-      previousFocus?.focus();
+      if (releasing) throw new Error('Settings host cleanup is in progress');
+      if (!closed) {
+        closed = true;
+        if (overlay === frame) overlay = undefined;
+      }
+      releasing = true;
+      failedDisposals.add(close);
+      const errors: unknown[] = [];
+      try {
+        for (const release of releases.splice(0).reverse()) {
+          try { release(); } catch (error) { releases.push(release); errors.push(error); }
+        }
+      } finally {
+        releasing = false;
+        if (!releases.length) failedDisposals.delete(close);
+      }
+      if (errors.length === 1) throw errors[0];
+      if (errors.length) throw new AggregateError(errors, 'Settings host cleanup failed');
     };
-    overlay = await mountSettingsFrame(container, {
-      token: result.data,
-      fallback,
-      ...(section ? { section } : {}),
-      onClose: close,
-      onDrag: clamp,
-    });
-    window.addEventListener('resize', resize);
-    window.visualViewport?.addEventListener('resize', resize);
-    window.visualViewport?.addEventListener('scroll', resize);
-    clamp();
     try {
-      await overlay.ready;
+      document.body.append(container);
+      frame = await mountSettingsFrame(container, {
+        token: result.data,
+        fallback,
+        ...(section ? { section } : {}),
+        onClose: close,
+        onDrag: clamp,
+      });
+      releases.push(() => frame!.dispose());
+      if (closed) throw new DOMException('Settings host closed during mount', 'AbortError');
+      overlay = frame;
+      releases.push(() => window.removeEventListener('resize', resize));
+      window.addEventListener('resize', resize);
+      if (viewport) {
+        releases.push(() => viewport.removeEventListener('resize', resize));
+        viewport.addEventListener('resize', resize);
+        releases.push(() => viewport.removeEventListener('scroll', resize));
+        viewport.addEventListener('scroll', resize);
+      }
+      clamp();
+      await frame.ready;
     } catch (error) {
-      close();
+      try { close(); } catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], 'Settings open and host cleanup failed', { cause: cleanupError });
+      }
       throw error;
     }
   })().finally(() => {

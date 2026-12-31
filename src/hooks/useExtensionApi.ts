@@ -1,9 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type SetStateAction } from 'react';
 
 import { DEFAULT_SETTINGS } from '../shared/constants';
-import { setLanguage } from '../shared/i18n';
+import { setLanguage, t as uiText } from '../shared/i18n';
 import { useLanguage } from './useLanguage';
+import { mediaActionContext, useMediaFeedbackGuard } from './useMediaActionScope';
+import { subscribeWithInitialSnapshot } from './initial-snapshot-subscription';
 import { initialUiThemeMode } from '../shared/ui-theme';
+import { SettingsReceiptFence } from '../modules/storage/settings-receipt-fence';
+import type { SettingsOrderReceipt } from '../modules/storage/settings-order-receipt';
+import type {
+  SettingsOrderView,
+  SettingsSaveResult,
+  SettingsSaveToken,
+} from '../modules/storage/settings-order';
 import { siteMediaRouteKey } from '../modules/detector/site-media';
 import { selectCachedNetworkTrackPair } from '../modules/resolver/cached-track-policy';
 import type {
@@ -26,6 +35,7 @@ import type {
   ResolvedSourceDownload,
   SourceCaptureStarted,
   TabMediaState,
+  ThemeMode,
   UiRequest,
 } from '../shared/types';
 import {
@@ -46,11 +56,17 @@ interface DownloadsUpdatedEvent {
 }
 
 interface SettingsUpdatedEvent {
-  type: 'SETTINGS_UPDATED';
-  settings: AppSettings;
+  type: 'SETTINGS_UPDATED' | 'SETTINGS_UPDATED_V2';
+  settings?: AppSettings;
+  receipt?: unknown;
 }
 
 type UiEvent = TabStateUpdatedEvent | DownloadsUpdatedEvent | SettingsUpdatedEvent;
+
+function uiEvent(message: unknown): Partial<UiEvent> | undefined {
+  if (message == null || typeof message !== 'object' || Array.isArray(message)) return undefined;
+  return message as Partial<UiEvent>;
+}
 
 function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -120,67 +136,339 @@ export function startPermissionMediaIntent(
   });
 }
 
-export function useAppSettings() {
+export interface InitialSettingsView {
+  (): Promise<Extract<SettingsOrderView, { status: 'ready' }> | undefined>;
+  takeInitialSuspension?: () => boolean;
+}
+
+export function useAppSettings(
+  initialAppearance?: Promise<ThemeMode>,
+  readInitialView?: InitialSettingsView,
+) {
   useLanguage();
   const [settings, setSettings] = useState<AppSettings>(() => ({
     ...DEFAULT_SETTINGS,
     themeMode: initialUiThemeMode(),
   }));
+  const [appearanceReady, setAppearanceReady] = useState(!initialAppearance);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string>();
+  const pendingSaves = useRef(0);
+  const [error, setErrorState] = useState<string>();
+  const errorOwner = useRef<object | undefined>(undefined);
+  const readErrorOwner = useRef<object | undefined>(undefined);
+  const setError = useCallback((value: SetStateAction<string | undefined>) => {
+    // Foreground/save feedback supersedes an older read, even before React commits.
+    errorOwner.current = {};
+    readErrorOwner.current = undefined;
+    setErrorState(value);
+  }, []);
+  const [settingsRecovery, setSettingsRecovery] =
+    useState<Extract<SettingsOrderView, { status: 'recovery-required' }>>();
+  const saveFeedbackGuard = useMediaFeedbackGuard('settings-save');
+  const receiptFence = useRef(new SettingsReceiptFence());
+  const refreshSettings = useRef<(() => Promise<void>) | undefined>(undefined);
+  const optionsSuspended = useRef<boolean | undefined>(undefined);
+  const initialView = useRef<ReturnType<InitialSettingsView> | null | undefined>(undefined);
 
   useEffect(() => {
-    let cancelled = false;
-    void sendUiRequest<AppSettings>({ type: 'GET_SETTINGS' })
-      .then((value) => {
-        if (!cancelled) {
-          setLanguage(value.uiLanguage);
-          setSettings(value);
-        }
-      })
-      .catch((reason: unknown) => {
-        if (!cancelled) setError(errorMessage(reason));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    const listener = (message: unknown) => {
-      const event = message as Partial<UiEvent>;
-      if (event.type === 'SETTINGS_UPDATED' && 'settings' in event && event.settings) {
-        setLanguage(event.settings.uiLanguage);
-        setSettings(event.settings);
+    let disposed = false,
+      reading: Promise<void> | undefined,
+      readStarting = false,
+      readDirty = false;
+    let suspended = false;
+    let generation = 0;
+    const apply = (receipt: unknown, authoritative = false) => {
+      if (disposed) return;
+      const result = receiptFence.current.accept(receipt, authoritative);
+      if (result === 'applied') {
+        const value = receiptFence.current.current!.settings;
+        setLanguage(value.uiLanguage);
+        setSettings(value);
+        if (initialAppearance) setAppearanceReady(true);
       }
+      return result;
     };
-    chrome.runtime.onMessage.addListener(listener);
-    return () => {
-      cancelled = true;
-      chrome.runtime.onMessage.removeListener(listener);
+    const read = (): Promise<void> => {
+      if (disposed || suspended) return Promise.resolve();
+      if (reading) {
+        readDirty = true;
+        return reading;
+      }
+      if (readStarting) {
+        readDirty = true;
+        return Promise.resolve();
+      }
+      const startedGeneration = generation;
+      const live = () => !disposed && !suspended && generation === startedGeneration;
+      const started = receiptFence.current.current;
+      const startedErrorOwner = errorOwner.current;
+      const precedingReadError = readErrorOwner.current;
+      const publishReadError = (message: string) => {
+        if (disposed || errorOwner.current !== startedErrorOwner) return;
+        const owner = {};
+        errorOwner.current = owner;
+        readErrorOwner.current = owner;
+        setErrorState(message);
+      };
+      readStarting = true;
+      if (readInitialView && initialView.current === undefined) {
+        const pending = Promise.resolve().then(readInitialView).catch(() => undefined);
+        initialView.current = pending;
+        void pending.then(() => {
+          if (initialView.current === pending) initialView.current = null;
+        });
+      }
+      const workerView = () => sendUiRequest<SettingsOrderView>({ type: 'GET_SETTINGS_V2' });
+      const request = initialView.current
+        ? initialView.current.then((view) => {
+            if (view) return view;
+            if (!live()) throw new Error('Settings view is no longer mounted');
+            return workerView();
+          })
+        : workerView();
+      const pendingRead = request
+        .then((view) => {
+          if (!live()) return;
+          const authority = receiptFence.current.authorityId;
+          if (authority !== started?.authorityId && authority !== view.receipt?.authorityId) {
+            // A newer publication established another authority during this read.
+            readDirty = true;
+            return;
+          }
+          if (view.status !== 'ready') {
+            setSettingsRecovery(view);
+            if (view.receipt) apply(view.receipt, true);
+            publishReadError(view.reason);
+            return;
+          }
+          setSettingsRecovery(undefined);
+          if (apply(view.receipt, true) === 'resync') throw new Error('设置回执不一致，请重新打开');
+          const current = receiptFence.current.current;
+          if (
+            precedingReadError !== undefined &&
+            errorOwner.current === startedErrorOwner &&
+            readErrorOwner.current === precedingReadError &&
+            current?.authorityId === view.receipt.authorityId &&
+            current.revision === view.receipt.revision &&
+            current.requestId === view.receipt.requestId
+          ) {
+            // Only a verified current receipt retires this read's own obsolete
+            // error. A stale reply cannot erase newer mutation/save feedback.
+            errorOwner.current = undefined;
+            readErrorOwner.current = undefined;
+            setErrorState(undefined);
+          }
+        })
+        .catch((reason) => {
+          const current = receiptFence.current.current;
+          if (
+            live() &&
+            (!current ||
+              (current.authorityId === started?.authorityId &&
+                current.revision === started?.revision))
+          )
+            publishReadError(errorMessage(reason));
+        })
+        .finally(() => {
+          if (!live()) return;
+          reading = undefined;
+          setLoading(false);
+          if (readDirty) {
+            readDirty = false;
+            void read();
+          }
+        });
+      readStarting = false;
+      if (live()) reading = pendingRead;
+      else if (!disposed && !suspended && readDirty) {
+        readDirty = false;
+        void read();
+      }
+      return pendingRead;
     };
-  }, []);
-
-  const saveSettings = useCallback(async (patch: Partial<AppSettings>, base?: AppSettings) => {
-    setSaving(true);
-    setError(undefined);
-    try {
-      const value = await sendUiRequest<AppSettings>({
-        type: 'SAVE_SETTINGS',
-        patch,
-        ...(base ? { base } : {}),
-      });
-      setLanguage(value.uiLanguage);
-      setSettings(value);
-      return value;
-    } catch (reason) {
-      const message = errorMessage(reason);
-      setError(message);
-      throw reason;
-    } finally {
-      setSaving(false);
+    const listener = (message: unknown) => {
+      if (suspended) return;
+      const event = uiEvent(message);
+      if (event?.type === 'SETTINGS_UPDATED_V2') {
+        const result = apply(event.receipt);
+        if (result === 'resync') void read();
+        else if (result === 'applied' && (reading || readStarting)) readDirty = true;
+        else if (
+          (result === 'applied' || result === 'ignored') &&
+          !reading &&
+          !readStarting &&
+          readErrorOwner.current !== undefined &&
+          errorOwner.current === readErrorOwner.current
+        ) {
+          // An accepted push proves a commit, not current native-witness readiness.
+          // Only its current stamp may wake one authoritative read to recover the
+          // owned READ error; stale events and foreground/save errors cannot do so.
+          const current = receiptFence.current.current;
+          const receipt = event.receipt as SettingsOrderReceipt; // validated by apply
+          if (
+            current?.authorityId === receipt.authorityId &&
+            current.revision === receipt.revision &&
+            current.requestId === receipt.requestId
+          )
+            void read();
+        }
+      } else if (event?.type === 'SETTINGS_UPDATED') void read();
+    };
+    const changed = (changes: Record<string, unknown>, area: string) => {
+      if (
+        (area === 'sync' && 'foxfetch:settings' in changes) ||
+        (area === 'local' && 'foxfetch:video-save-policy' in changes)
+      )
+        void read();
+    };
+    const visible = () => {
+      if (document.visibilityState !== 'hidden') void read();
+    };
+    // pagehide can leave the URL unchanged. A restored document must not wait on
+    // a suspended read, or let its completion clear the next read's slot.
+    const hide = () => {
+      suspended = optionsSuspended.current = true;
+      generation++;
+      initialView.current = null;
+      reading = undefined;
+      readDirty = false;
+    };
+    const show = (event: PageTransitionEvent) => {
+      if (!suspended || event.persisted === false) return;
+      suspended = optionsSuspended.current = false;
+      void read();
+    };
+    if (readInitialView) {
+      window.addEventListener('pagehide', hide);
+      window.addEventListener('pageshow', show);
+      // Take the bootstrap snapshot after subscribing. StrictMode can replay
+      // effects, so retain the live state rather than reusing a stale snapshot.
+      optionsSuspended.current ??= readInitialView.takeInitialSuspension?.() ?? false;
+      if (optionsSuspended.current) hide();
     }
-  }, []);
+    refreshSettings.current = read;
+    chrome.runtime.onMessage.addListener(listener);
+    chrome.storage?.onChanged?.addListener(changed);
+    window.addEventListener('focus', visible);
+    document.addEventListener('visibilitychange', visible);
+    void read();
+    if (initialAppearance) {
+      void initialAppearance.then((themeMode) => {
+        // The raw appearance fallback never overrides a verified settings receipt.
+        if (disposed || receiptFence.current.current) return;
+        setSettings((previous) => ({ ...previous, themeMode }));
+        setAppearanceReady(true);
+      });
+    }
+    return () => {
+      disposed = true;
+      if (readInitialView) {
+        window.removeEventListener('pagehide', hide);
+        window.removeEventListener('pageshow', show);
+      }
+      refreshSettings.current = undefined;
+      chrome.runtime.onMessage.removeListener(listener);
+      chrome.storage?.onChanged?.removeListener(changed);
+      window.removeEventListener('focus', visible);
+      document.removeEventListener('visibilitychange', visible);
+    };
+  }, [initialAppearance, readInitialView]);
 
-  return { settings, setSettings, loading, saving, error, setError, saveSettings };
+  const saveSettingsWithReceipt = useCallback(
+    async (patch: Partial<AppSettings>, base?: AppSettings, importChoice?: boolean) => {
+      const ownsFeedback = saveFeedbackGuard();
+      if (!ownsFeedback()) throw new Error('设置界面已关闭，请重新打开后保存');
+      pendingSaves.current += 1;
+      setSaving(true);
+      setError(undefined);
+      try {
+        const authorityId = receiptFence.current.current?.authorityId;
+        if (!authorityId) throw new Error('设置尚未完成验证，请重新打开后保存');
+        const token =
+          importChoice === undefined
+            ? await sendUiRequest<SettingsSaveToken>({
+                type: 'STAGE_SETTINGS_SAVE_V2',
+                authorityId,
+                patch,
+                ...(base ? { base } : {}),
+              })
+            : await sendUiRequest<SettingsSaveToken>({
+                type: 'IMPORT_SETTINGS_CANDIDATE_V2',
+                authorityId,
+                fingerprint: settingsRecovery?.candidate?.fingerprint ?? '',
+                saveAs: importChoice,
+              });
+        let result: SettingsSaveResult;
+        try {
+          result = await sendUiRequest<SettingsSaveResult>({
+            type: 'WAIT_SETTINGS_SAVE_V2',
+            token,
+          });
+        } catch {
+          result = await sendUiRequest<SettingsSaveResult>({
+            type: 'READ_SETTINGS_SAVE_V2',
+            token,
+          });
+        }
+        // Accepted background saves still settle after the view closes. Only
+        // their UI/global-language feedback belongs to this mounted generation.
+        if (ownsFeedback()) {
+          if (result.status === 'saved') {
+            setSettingsRecovery(undefined);
+            const accepted = receiptFence.current.accept(result.receipt);
+            if (accepted === 'applied') {
+              const value = receiptFence.current.current!.settings;
+              setLanguage(value.uiLanguage);
+              setSettings(value);
+            } else if (accepted === 'resync') void refreshSettings.current?.();
+          } else if (result.status === 'receipt-pending') {
+            setSettingsRecovery(undefined);
+            setError(uiText('settings.receiptPending'));
+          }
+        }
+        if (result.status === 'failed') throw new Error(result.error);
+        if (result.status === 'partial')
+          throw new Error(uiText('settings.partialWrite'));
+        if (result.status === 'queued')
+          throw new Error(uiText('settings.saveQueued'));
+        return result;
+      } catch (reason) {
+        const message = errorMessage(reason);
+        if (ownsFeedback()) setError(message);
+        throw reason;
+      } finally {
+        pendingSaves.current -= 1;
+        if (ownsFeedback()) setSaving(pendingSaves.current > 0);
+      }
+    },
+    [saveFeedbackGuard, settingsRecovery, setError],
+  );
+  const saveSettings = useCallback(
+    async (patch: Partial<AppSettings>, base?: AppSettings) => {
+      const result = await saveSettingsWithReceipt(patch, base);
+      return result.status === 'saved' ? result.receipt.settings : result.settings;
+    },
+    [saveSettingsWithReceipt],
+  );
+
+  const confirmSettingsImport = useCallback(
+    (saveAs: boolean) => saveSettingsWithReceipt({}, undefined, saveAs),
+    [saveSettingsWithReceipt],
+  );
+  return {
+    settings,
+    setSettings,
+    appearanceReady,
+    loading,
+    saving,
+    error,
+    setError,
+    saveSettings,
+    saveSettingsWithReceipt,
+    settingsRecovery,
+    confirmSettingsImport,
+  };
 }
 
 export interface UseTabMediaOptions {
@@ -257,6 +545,51 @@ export function mediaProductAssetIds(
   return [audioAssetId];
 }
 
+/** Capture the displayed selection before the first asynchronous operation. */
+export function playbackRequestForView(
+  state: TabMediaState | undefined,
+  tabId: number | undefined,
+  command: PlaybackCommand,
+  frameId?: number,
+  elementId?: string,
+): Extract<UiRequest, { type: 'PLAYBACK_COMMAND' }> {
+  if (tabId == null) throw new Error('正在读取当前标签页，请稍后再试');
+  const request: Extract<UiRequest, { type: 'PLAYBACK_COMMAND' }> = {
+    type: 'PLAYBACK_COMMAND',
+    tabId,
+    command,
+    ...(frameId == null ? {} : { frameId }),
+    ...(elementId == null ? {} : { elementId }),
+  };
+  if (command.action === 'showController' || command.action === 'toggleController') return request;
+  if (!state || state.tabId !== tabId) throw new Error('当前媒体已变化，请稍后再试');
+  const target = state.mediaElements.find(
+    (element) =>
+      (elementId == null || element.elementId === elementId) &&
+      (frameId == null || element.frameId === frameId),
+  );
+  if (
+    !target ||
+    !target.documentKey ||
+    !Number.isSafeInteger(target.lifecycleGeneration) ||
+    target.lifecycleGeneration < 0 ||
+    !Number.isSafeInteger(state.mediaEpoch ?? 0) ||
+    (state.mediaEpoch ?? 0) < 0
+  )
+    throw new Error('当前媒体正在更新，请稍后再试');
+  request.frameId = target.frameId;
+  request.elementId = target.elementId;
+  request.expectedView = {
+    pageUrl: state.pageUrl,
+    mediaEpoch: state.mediaEpoch ?? 0,
+    frameId: target.frameId,
+    elementId: target.elementId,
+    lifecycleGeneration: target.lifecycleGeneration,
+    documentKey: target.documentKey,
+  };
+  return request;
+}
+
 export function useTabMedia({
   scanOnMount = true,
   requestHostPermissionOnManualScan = false,
@@ -268,12 +601,35 @@ export function useTabMedia({
   const [error, setError] = useState<string>();
   const activeTabRef = useRef<ActiveTabInfo | undefined>(undefined);
   const requestGenerationRef = useRef(0);
+  const snapshotReceiptRevisionRef = useRef(0);
+  const latestMediaStateRef = useRef<TabMediaState | undefined>(undefined);
+  const committedFeedbackGuard = useMediaFeedbackGuard(mediaActionContext(activeTab, state));
+  const observedActionContext = useRef<string | undefined>(undefined);
+  const actionContextRevision = useRef(0);
+  const commitMediaState = useCallback((next: TabMediaState | undefined) => {
+    latestMediaStateRef.current = next;
+    const context = mediaActionContext(activeTabRef.current, next);
+    if (observedActionContext.current !== context) {
+      observedActionContext.current = context;
+      actionContextRevision.current += 1;
+    }
+    setState(next);
+  }, []);
+  const operationFeedbackGuard = useCallback(() => {
+    const ownsCommittedContext = committedFeedbackGuard();
+    const revision = actionContextRevision.current;
+    // Runtime events can arrive in the same React batch as an older reply.
+    // Invalidate at snapshot receipt, not only after React commits the view.
+    return () => ownsCommittedContext() && revision === actionContextRevision.current;
+  }, [committedFeedbackGuard]);
 
   const scanTab = useCallback(
     async (tabId: number, showController: boolean | undefined, generation: number) => {
       if (generation !== requestGenerationRef.current) return undefined;
       setScanning(true);
       setError(undefined);
+      const receipt = snapshotReceiptRevisionRef.current;
+      const startedEpoch = latestMediaStateRef.current?.mediaEpoch;
       try {
         const next = await sendUiRequest<TabMediaState>({
           type: 'SCAN_TAB',
@@ -281,21 +637,37 @@ export function useTabMedia({
           ...(showController == null ? {} : { showController }),
         });
         if (generation === requestGenerationRef.current && activeTabRef.current?.tabId === tabId) {
-          setState(next);
+          if (next.tabId !== tabId ||
+              siteMediaRouteKey(next.pageUrl) !== siteMediaRouteKey(activeTabRef.current.url))
+            return undefined;
+          const latest = latestMediaStateRef.current;
+          if (receipt !== snapshotReceiptRevisionRef.current && latest) {
+            const epoch = latest.mediaEpoch ?? 0;
+            const incoming = next.mediaEpoch ?? 0;
+            // A scan also broadcasts intermediate progress. Keep its final
+            // reply unless a newer media generation or ready snapshot won.
+            if (epoch > incoming || (epoch === incoming && latest.status === 'ready' &&
+                latest.scannedAt >= next.scannedAt)) return latest;
+          }
+          commitMediaState(next);
           return next;
         }
         return undefined;
       } catch (reason) {
-        if (generation === requestGenerationRef.current) {
-          setError(isTransientPageSyncError(reason) ? undefined : errorMessage(reason));
-        }
-        if (isTransientPageSyncError(reason)) return undefined;
-        throw reason;
+        if (generation !== requestGenerationRef.current || activeTabRef.current?.tabId !== tabId)
+          return undefined;
+        const latest = latestMediaStateRef.current;
+        if (receipt !== snapshotReceiptRevisionRef.current && latest?.status === 'ready' &&
+            latest.tabId === tabId && startedEpoch !== undefined && startedEpoch >= 0 &&
+            latest.mediaEpoch !== undefined && latest.mediaEpoch > startedEpoch)
+          return undefined;
+        setError(isTransientPageSyncError(reason) ? undefined : errorMessage(reason));
+        return undefined;
       } finally {
         if (generation === requestGenerationRef.current) setScanning(false);
       }
     },
-    [],
+    [commitMediaState],
   );
 
   const refresh = useCallback(async () => {
@@ -310,15 +682,25 @@ export function useTabMedia({
       const preserveCommittedState = sameTabMediaViewContext(previousTab, tab);
       activeTabRef.current = tab;
       setActiveTab(tab);
-      if (!preserveCommittedState && previousTab) setState(undefined);
+      if (!preserveCommittedState && previousTab) commitMediaState(undefined);
       let current: TabMediaState | undefined;
+      const receiptRevision = snapshotReceiptRevisionRef.current;
       try {
         current = await sendUiRequest<TabMediaState>({ type: 'GET_TAB_STATE', tabId: tab.tabId });
         if (generation !== requestGenerationRef.current) return;
-        if (siteMediaRouteKey(current.pageUrl) === siteMediaRouteKey(tab.url)) setState(current);
+        // A same-route push can supersede this read without cancelling the
+        // current scan. Reconcile both commit and auto-scan from that receipt.
+        if (receiptRevision !== snapshotReceiptRevisionRef.current)
+          current = latestMediaStateRef.current;
+        else if (current.tabId === tab.tabId && siteMediaRouteKey(current.pageUrl) === siteMediaRouteKey(tab.url))
+          commitMediaState(current);
         else current = undefined;
       } catch {
-        current = undefined;
+        if (generation !== requestGenerationRef.current) return;
+        current =
+          receiptRevision !== snapshotReceiptRevisionRef.current
+            ? latestMediaStateRef.current
+            : undefined;
       }
       if (scanOnMount && (!current || current.status === 'idle')) {
         await scanTab(tab.tabId, undefined, generation);
@@ -328,7 +710,7 @@ export function useTabMedia({
     } finally {
       if (generation === requestGenerationRef.current) setLoading(false);
     }
-  }, [scanOnMount, scanTab]);
+  }, [scanOnMount, scanTab, commitMediaState]);
 
   useEffect(() => {
     void refresh();
@@ -364,7 +746,7 @@ export function useTabMedia({
         };
         activeTabRef.current = nextTab;
         setActiveTab(nextTab);
-        if (!sameTabMediaViewContext(previousTab, nextTab)) setState(undefined);
+        if (!sameTabMediaViewContext(previousTab, nextTab)) commitMediaState(undefined);
         setScanning(false);
         setError(undefined);
         scheduleRefresh();
@@ -379,22 +761,26 @@ export function useTabMedia({
     chrome.tabs.onUpdated.addListener(handleTabUpdated);
     chrome.windows.onFocusChanged.addListener(handleWindowFocus);
     return () => {
+      requestGenerationRef.current += 1;
       if (refreshTimer != null) clearTimeout(refreshTimer);
       chrome.tabs.onActivated.removeListener(handleTabActivated);
       chrome.tabs.onUpdated.removeListener(handleTabUpdated);
       chrome.windows.onFocusChanged.removeListener(handleWindowFocus);
     };
-  }, [refresh]);
+  }, [refresh, commitMediaState]);
 
   useEffect(() => {
+    let disposed = false;
     const listener = (message: unknown) => {
-      const event = message as Partial<UiEvent>;
-      if (event.type !== 'TAB_STATE_UPDATED' || !('state' in event) || !event.state) return;
+      if (disposed) return;
+      const event = uiEvent(message);
+      if (event?.type !== 'TAB_STATE_UPDATED' || !('state' in event) || !event.state) return;
       const currentTab = activeTabRef.current;
       if (
         event.state.tabId === currentTab?.tabId &&
         siteMediaRouteKey(event.state.pageUrl) === siteMediaRouteKey(currentTab.url)
       ) {
+        snapshotReceiptRevisionRef.current += 1;
         const nextTab: ActiveTabInfo = {
           tabId: event.state.tabId,
           url: event.state.pageUrl,
@@ -402,19 +788,23 @@ export function useTabMedia({
         };
         activeTabRef.current = nextTab;
         setActiveTab(nextTab);
-        setState(event.state);
+        commitMediaState(event.state);
         if (event.state.status === 'scanning' || event.state.status === 'ready') {
           setError(undefined);
         }
       }
     };
     chrome.runtime.onMessage.addListener(listener);
-    return () => chrome.runtime.onMessage.removeListener(listener);
-  }, []);
+    return () => {
+      disposed = true;
+      chrome.runtime.onMessage.removeListener(listener);
+    };
+  }, [commitMediaState]);
 
   const download = useCallback(
     async (assetIds: string[]) => {
       if (assetIds.length === 0) return [];
+      const ownsFeedback = operationFeedbackGuard();
       setError(undefined);
       try {
         const tabId = activeTabRef.current?.tabId;
@@ -458,16 +848,16 @@ export function useTabMedia({
         if (failures.length > 0) {
           const detail = failures[0]?.error;
           const message = `${failures.length}/${records.length} 个下载未能启动${detail ? `：${detail}` : ''}`;
-          setError(message);
+          if (ownsFeedback()) setError(message);
           if (failures.length === records.length) throw new Error(message);
         }
         return records;
       } catch (reason) {
-        setError(errorMessage(reason));
+        if (ownsFeedback()) setError(errorMessage(reason));
         throw reason;
       }
     },
-    [state],
+    [state, operationFeedbackGuard],
   );
 
   const downloadMediaProduct = useCallback(
@@ -479,6 +869,7 @@ export function useTabMedia({
       qualityId?: string,
       videoTrackId?: string,
     ): Promise<MediaProductDownloadResult> => {
+      const ownsFeedback = operationFeedbackGuard();
       setError(undefined);
       try {
         const tabId = activeTabRef.current?.tabId;
@@ -542,37 +933,38 @@ export function useTabMedia({
           if (failures.length > 0) {
             const detail = failures[0]?.error;
             const message = detail || '下载未能启动';
-            setError(message);
+            if (ownsFeedback()) setError(message);
             throw new Error(message);
           }
         }
         return result;
       } catch (reason) {
-        setError(errorMessage(reason));
+        if (ownsFeedback()) setError(errorMessage(reason));
         throw reason;
       }
     },
-    [state],
+    [state, operationFeedbackGuard],
   );
 
   const playback = useCallback(
     async (command: PlaybackCommand, frameId?: number, elementId?: string) => {
+      const ownsFeedback = operationFeedbackGuard();
       setError(undefined);
       try {
-        const currentTab = await sendUiRequest<ActiveTabInfo>({ type: 'GET_ACTIVE_TAB' });
-        return await sendUiRequest<PlaybackCommandResult>({
-          type: 'PLAYBACK_COMMAND',
-          tabId: currentTab.tabId,
-          ...(frameId == null ? {} : { frameId }),
-          ...(elementId == null ? {} : { elementId }),
+        const request = playbackRequestForView(
+          state,
+          activeTabRef.current?.tabId,
           command,
-        });
+          frameId,
+          elementId,
+        );
+        return await sendUiRequest<PlaybackCommandResult>(request);
       } catch (reason) {
-        setError(errorMessage(reason));
+        if (ownsFeedback()) setError(errorMessage(reason));
         throw reason;
       }
     },
-    [],
+    [state, operationFeedbackGuard],
   );
 
   const openSidePanel = useCallback(async () => {
@@ -585,24 +977,21 @@ export function useTabMedia({
 
   const startSourceCapture = useCallback(
     async (blobAssetId: string) => {
-      const tabId = activeTabRef.current?.tabId;
-      if (tabId == null) throw new Error('正在读取当前标签页，请稍后再试');
-      const sourceAsset = state?.assets.find((asset) => asset.id === blobAssetId);
-      if (!state || state.tabId !== tabId || !sourceAsset) {
-        throw new Error('当前媒体已变化，列表正在自动更新，请稍后再试');
-      }
-      const failedHttpUrl =
-        sourceAsset && /^https?:\/\//iu.test(sourceAsset.url) ? sourceAsset.url : undefined;
-      const cachedPair =
-        state && sourceAsset
-          ? selectCachedNetworkTrackPair(
-              state,
-              sourceAsset.frameId,
-              failedHttpUrl ? new Set([failedHttpUrl]) : undefined,
-            )
-          : undefined;
+      const ownsFeedback = operationFeedbackGuard();
       setError(undefined);
       try {
+        const tabId = activeTabRef.current?.tabId;
+        if (tabId == null) throw new Error('正在读取当前标签页，请稍后再试');
+        const sourceAsset = state?.assets.find((asset) => asset.id === blobAssetId);
+        if (!state || state.tabId !== tabId || !sourceAsset) {
+          throw new Error('当前媒体已变化，列表正在自动更新，请稍后再试');
+        }
+        const failedHttpUrl = /^https?:\/\//iu.test(sourceAsset.url) ? sourceAsset.url : undefined;
+        const cachedPair = selectCachedNetworkTrackPair(
+          state,
+          sourceAsset.frameId,
+          failedHttpUrl ? new Set([failedHttpUrl]) : undefined,
+        );
         if (!cachedPair) {
           const result = await startPermissionMediaIntent(
             {
@@ -629,35 +1018,40 @@ export function useTabMedia({
           ...(state.activeMedia ? { expectedMedia: state.activeMedia } : {}),
         });
       } catch (reason) {
-        setError(errorMessage(reason));
+        if (ownsFeedback()) setError(errorMessage(reason));
         throw reason;
       }
     },
-    [state],
+    [state, operationFeedbackGuard],
   );
 
-  const reloadSourceCapture = useCallback(async (captureId: string) => {
-    const tabId = activeTabRef.current?.tabId;
-    if (tabId == null) throw new Error('正在读取当前标签页，请稍后再试');
-    setError(undefined);
-    try {
-      return await sendUiRequest<SourceCaptureStarted>({
-        type: 'RELOAD_SOURCE_CAPTURE',
-        tabId,
-        captureId,
-      });
-    } catch (reason) {
-      setError(errorMessage(reason));
-      throw reason;
-    }
-  }, []);
+  const reloadSourceCapture = useCallback(
+    async (captureId: string) => {
+      const ownsFeedback = operationFeedbackGuard();
+      setError(undefined);
+      try {
+        const tabId = activeTabRef.current?.tabId;
+        if (tabId == null) throw new Error('正在读取当前标签页，请稍后再试');
+        return await sendUiRequest<SourceCaptureStarted>({
+          type: 'RELOAD_SOURCE_CAPTURE',
+          tabId,
+          captureId,
+        });
+      } catch (reason) {
+        if (ownsFeedback()) setError(errorMessage(reason));
+        throw reason;
+      }
+    },
+    [operationFeedbackGuard],
+  );
 
   const downloadResolvedSource = useCallback(
     async (captureId: string) => {
-      const tabId = activeTabRef.current?.tabId;
-      if (tabId == null) throw new Error('正在读取当前标签页，请稍后再试');
+      const ownsFeedback = operationFeedbackGuard();
       setError(undefined);
       try {
+        const tabId = activeTabRef.current?.tabId;
+        if (tabId == null) throw new Error('正在读取当前标签页，请稍后再试');
         if (!state || state.tabId !== tabId) {
           throw new Error('当前媒体正在自动更新，请稍后再试');
         }
@@ -682,28 +1076,35 @@ export function useTabMedia({
           captureId,
         });
       } catch (reason) {
-        setError(errorMessage(reason));
+        if (ownsFeedback()) setError(errorMessage(reason));
         throw reason;
       }
     },
-    [state],
+    [state, operationFeedbackGuard],
   );
 
-  const cancelSourceCapture = useCallback(async (captureId: string) => {
-    const tabId = activeTabRef.current?.tabId;
-    if (tabId == null) throw new Error('正在读取当前标签页，请稍后再试');
-    setError(undefined);
-    try {
-      await sendUiRequest<null>({ type: 'CANCEL_SOURCE_CAPTURE', tabId, captureId });
-    } catch (reason) {
-      setError(errorMessage(reason));
-      throw reason;
-    }
-  }, []);
+  const cancelSourceCapture = useCallback(
+    async (captureId: string) => {
+      const ownsFeedback = operationFeedbackGuard();
+      setError(undefined);
+      try {
+        const tabId = activeTabRef.current?.tabId;
+        if (tabId == null) throw new Error('正在读取当前标签页，请稍后再试');
+        await sendUiRequest<null>({ type: 'CANCEL_SOURCE_CAPTURE', tabId, captureId });
+      } catch (reason) {
+        if (ownsFeedback()) setError(errorMessage(reason));
+        throw reason;
+      }
+    },
+    [operationFeedbackGuard],
+  );
 
   const scanCurrent = useCallback(
     async (showController?: boolean) => {
       const generation = ++requestGenerationRef.current;
+      // Superseded requests can no longer release their own indicators.
+      setLoading(false);
+      setScanning(false);
       let currentTab = activeTabRef.current;
       try {
         if (!currentTab) {
@@ -759,23 +1160,24 @@ export function useDownloads() {
   const [downloads, setDownloads] = useState<DownloadRecord[]>([]);
 
   useEffect(() => {
-    let cancelled = false;
-    void sendUiRequest<DownloadRecord[]>({ type: 'GET_DOWNLOADS' })
-      .then((items) => {
-        if (!cancelled) setDownloads(items);
-      })
-      .catch(() => undefined);
-    const listener = (message: unknown) => {
-      const event = message as Partial<UiEvent>;
-      if (event.type === 'DOWNLOADS_UPDATED' && 'downloads' in event && event.downloads) {
-        setDownloads(event.downloads);
-      }
-    };
-    chrome.runtime.onMessage.addListener(listener);
-    return () => {
-      cancelled = true;
-      chrome.runtime.onMessage.removeListener(listener);
-    };
+    return subscribeWithInitialSnapshot<DownloadRecord[]>({
+      subscribe(receive) {
+        const listener = (message: unknown) => {
+          const event = uiEvent(message);
+          if (
+            event?.type === 'DOWNLOADS_UPDATED' &&
+            'downloads' in event &&
+            Array.isArray(event.downloads)
+          ) {
+            receive(event.downloads);
+          }
+        };
+        chrome.runtime.onMessage.addListener(listener);
+        return () => chrome.runtime.onMessage.removeListener(listener);
+      },
+      read: () => sendUiRequest<DownloadRecord[]>({ type: 'GET_DOWNLOADS' }),
+      receive: setDownloads,
+    });
   }, []);
 
   return downloads;

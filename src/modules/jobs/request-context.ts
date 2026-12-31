@@ -1,4 +1,8 @@
 import type { MediaAsset, MergeJobSeed, MergeJobSourceContext } from '../../shared/types';
+import {
+  sameRequestRuleReference,
+  type RequestRuleReference,
+} from '../../shared/request-rule-lease';
 import { extensionFromUrl, sanitizeFilename, stableId } from '../../shared/utils';
 import {
   installMediaRequestContext,
@@ -94,41 +98,53 @@ export function mergeJobDownloadAssets(job: MergeJobSeed): [MediaAsset, MediaAss
 }
 
 export interface MergeJobRequestContextDependencies {
-  install(source: MediaRequestContextSource): Promise<number | undefined>;
-  release(ruleIds: readonly number[]): Promise<void>;
+  install(
+    source: MediaRequestContextSource,
+    ownerId: string,
+  ): Promise<RequestRuleReference | undefined>;
+  release(ruleIds: readonly RequestRuleReference[], ownerId?: string): Promise<void>;
 }
 
 const DEFAULT_DEPENDENCIES: MergeJobRequestContextDependencies = {
-  install: (source) => installMediaRequestContext(source, 'merge'),
+  install: (source, ownerId) => installMediaRequestContext(source, 'merge', ownerId),
   release: releaseMediaRequestContexts,
 };
 
 /** Owns the exact DNR rules used by one visible merge job page. */
 export class MergeJobRequestContextLease {
-  private ruleIds: number[] = [];
+  private ruleIds: RequestRuleReference[] = [];
+  private ownerId?: string;
   private mutationTail: Promise<void> = Promise.resolve();
 
   constructor(private readonly dependencies = DEFAULT_DEPENDENCIES) {}
 
-  get activeRuleIds(): number[] {
-    return [...this.ruleIds];
+  get activeRuleIds(): RequestRuleReference[] {
+    return structuredClone(this.ruleIds);
   }
 
-  ensure(job: MergeJobSeed): Promise<number[]> {
+  ensure(job: MergeJobSeed): Promise<RequestRuleReference[]> {
+    // Sources and nested headers belong to this invocation, not to a mutable
+    // caller object that may change while another lease operation is pending.
+    const sources = mergeJobRequestContextSources(job);
+    const ownerId = job.id;
     return this.serialize(async () => {
       await this.releaseCurrent();
-      const installed: number[] = [];
+      this.ownerId = ownerId;
+      const installed: RequestRuleReference[] = [];
+      this.ruleIds = installed;
       try {
-        for (const source of mergeJobRequestContextSources(job)) {
-          const id = await this.dependencies.install(source);
-          if (id != null && !installed.includes(id)) installed.push(id);
+        for (const source of sources) {
+          const id = await this.dependencies.install(source, ownerId);
+          if (id != null && !installed.some((ref) => sameRequestRuleReference(ref, id)))
+            installed.push(structuredClone(id));
         }
       } catch (error) {
-        if (installed.length > 0) await this.dependencies.release(installed).catch(() => undefined);
+        // Failed rollback must keep ownership so release()/the next ensure()
+        // can retry; forgetting these ids leaves live header rules orphaned.
+        await this.releaseCurrent().catch(() => undefined);
         throw error;
       }
-      this.ruleIds = installed;
-      return [...installed];
+      return structuredClone(installed);
     });
   }
 
@@ -138,8 +154,8 @@ export class MergeJobRequestContextLease {
 
   private async releaseCurrent(): Promise<void> {
     if (this.ruleIds.length === 0) return;
-    const current = [...this.ruleIds];
-    await this.dependencies.release(current);
+    const current = structuredClone(this.ruleIds);
+    await this.dependencies.release(current, this.ownerId);
     this.ruleIds = [];
   }
 

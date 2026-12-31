@@ -13,7 +13,7 @@ export function stableId(input: string): string {
 export function extensionFromUrl(url: string): string | undefined {
   try {
     const pathname = new URL(url).pathname;
-    const lastSegment = pathname.split('/').pop() ?? '';
+    const lastSegment = pathname.slice(pathname.lastIndexOf('/') + 1);
     const dot = lastSegment.lastIndexOf('.');
     if (dot < 0 || dot === lastSegment.length - 1) return undefined;
     return lastSegment.slice(dot + 1).toLowerCase();
@@ -53,7 +53,9 @@ const MIME_EXTENSION_MAP: Readonly<Record<string, string>> = {
 
 export function extensionFromMime(mime?: string): string | undefined {
   const normalized = mime?.split(';', 1)[0]?.trim().toLowerCase();
-  return normalized ? MIME_EXTENSION_MAP[normalized] : undefined;
+  return normalized && Object.hasOwn(MIME_EXTENSION_MAP, normalized)
+    ? MIME_EXTENSION_MAP[normalized]
+    : undefined;
 }
 
 /**
@@ -108,20 +110,53 @@ export function classifyMedia(url: string, mime = ''): MediaKind | undefined {
 export function sanitizeFilename(input: string, fallback = 'foxfetch-media'): string {
   const cleaned = input
     .normalize('NFKC')
-    .replace(/[<>:"/\\|?*\p{Cc}]/gu, '-')
+    .replace(/[<>:"/\\|?*\p{Cc}\p{Cs}]/gu, '-')
     .replace(/[. ]+$/g, '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 160);
+    .slice(0, 160)
+    .replace(/[\uD800-\uDBFF]$/u, '')
+    .replace(/[. ]+$/u, '');
   return cleaned || fallback;
 }
 
-export function filenameFromUrl(url: string, fallback: string): string {
+/** Generated basenames only. Never rewrite a directory or an existing file handle. */
+export function mediaOutputFilename(title: string, extension: string, fallback: string): string {
+  const cleaned = sanitizeFilename(title, '') || sanitizeFilename(fallback);
+  let suffix = !extension || /^\.[A-Za-z0-9]{1,16}$/u.test(extension) ? extension : '.bin';
+  let stem = cleaned;
+  if (suffix && cleaned.toLowerCase().endsWith(suffix.toLowerCase())) {
+    suffix = cleaned.slice(-suffix.length);
+    stem = cleaned.slice(0, -suffix.length);
+  }
+  // Windows treats a device name followed by another extension as reserved too.
+  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$) *(?:\.|$)/iu.test(stem)) {
+    stem = '_' + stem;
+  }
+  // The project limit is 120 UTF-16 units. Leave room below 255 UTF-8
+  // bytes for browser collision suffixes on byte-limited volumes.
+  let units = 0;
+  let bytes = suffix.length;
+  for (const char of stem) {
+    const cp = char.codePointAt(0)!;
+    bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    if (bytes > 240 || units + char.length + suffix.length > 120) break;
+    units += char.length;
+  }
+  return (stem.slice(0, units).replace(/[. ]+$/u, '') || 'FoxFetch-media') + suffix;
+}
+
+export function filenameFromUrl(url: string, fallback: string | (() => string)): string {
+  // Large inline URLs need not be hashed for a fallback that will never be used.
+  const getFallback = () => (typeof fallback === 'function' ? fallback() : fallback);
   try {
-    const raw = decodeURIComponent(new URL(url).pathname.split('/').pop() ?? '');
-    return sanitizeFilename(raw || fallback, fallback);
+    const pathname = new URL(url).pathname;
+    const raw = decodeURIComponent(pathname.slice(pathname.lastIndexOf('/') + 1));
+    if (raw) return sanitizeFilename(raw, '') || getFallback();
+    const fallbackName = getFallback();
+    return sanitizeFilename(fallbackName, fallbackName);
   } catch {
-    return sanitizeFilename(fallback);
+    return sanitizeFilename(getFallback());
   }
 }
 

@@ -133,46 +133,13 @@ export function classifyBilibiliDynamicRange(
   };
 }
 
-function readUint16(bytes: Uint8Array, offset: number): number | undefined {
-  return offset >= 0 && offset + 2 <= bytes.byteLength
-    ? new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint16(offset)
-    : undefined;
-}
-
-function readUint32(bytes: Uint8Array, offset: number): number | undefined {
-  return offset >= 0 && offset + 4 <= bytes.byteLength
-    ? new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(offset)
-    : undefined;
-}
-
-function asciiAt(bytes: Uint8Array, offset: number, value: string): boolean {
-  if (offset < 0 || offset + value.length > bytes.byteLength) return false;
-  for (let index = 0; index < value.length; index += 1) {
-    if (bytes[offset + index] !== value.charCodeAt(index)) return false;
-  }
-  return true;
-}
-
-interface LocatedBox {
-  type: string;
-  payloadOffset: number;
-  end: number;
-}
-
-/** Locate only structurally bounded box headers; arbitrary payload text is ignored. */
-function locateBoxes(bytes: Uint8Array, expected: readonly string[]): LocatedBox[] {
-  const located: LocatedBox[] = [];
-  for (let typeOffset = 4; typeOffset + 4 <= bytes.byteLength; typeOffset += 1) {
-    const type = expected.find((candidate) => asciiAt(bytes, typeOffset, candidate));
-    if (!type) continue;
-    const size = readUint32(bytes, typeOffset - 4);
-    if (size == null || size < 8) continue;
-    const end = typeOffset - 4 + size;
-    if (end > bytes.byteLength) continue;
-    located.push({ type, payloadOffset: typeOffset + 4, end });
-  }
-  return located;
-}
+// Big-endian FourCCs for the bounded initialization hint scan.
+const DVCC = 0x64766343;
+const DVVC = 0x64767643;
+const DVWC = 0x64767743;
+const COLR = 0x636f6c72;
+const NCLX = 0x6e636c78;
+const NCLC = 0x6e636c63;
 
 /**
  * Inspect an ISO-BMFF initialization segment for Dolby Vision configuration or
@@ -182,37 +149,43 @@ function locateBoxes(bytes: Uint8Array, expected: readonly string[]): LocatedBox
 export function sniffBilibiliIsoBmffDynamicRange(
   input: ArrayBuffer | ArrayBufferView,
 ): BilibiliIsoBmffDynamicRange | undefined {
-  const bytes =
-    input instanceof ArrayBuffer
-      ? new Uint8Array(input)
-      : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-  const dolbyBox = locateBoxes(bytes, ['dvcC', 'dvvC', 'dvwC'])[0];
-  if (dolbyBox) {
-    const packedProfile =
-      dolbyBox.payloadOffset + 2 < dolbyBox.end ? bytes[dolbyBox.payloadOffset + 2] : undefined;
-    const dolbyVisionProfile = packedProfile == null ? undefined : (packedProfile >> 1) & 0x7f;
-    return {
-      dynamicRange: 'Dolby Vision',
-      evidence: {
-        source: 'initialization-segment',
-        range: 'Dolby Vision',
-        detail: dolbyBox.type,
-      },
-      ...(dolbyVisionProfile == null ? {} : { dolbyVisionProfile }),
-    };
-  }
-
-  for (const box of locateBoxes(bytes, ['colr'])) {
-    if (!asciiAt(bytes, box.payloadOffset, 'nclx') && !asciiAt(bytes, box.payloadOffset, 'nclc')) {
-      continue;
+  const view = ArrayBuffer.isView(input)
+    ? new DataView(input.buffer, input.byteOffset, input.byteLength)
+    : new DataView(input);
+  let hdr: BilibiliIsoBmffDynamicRange | undefined;
+  // Nested boxes can start at any alignment. Keep the first HDR hint while
+  // looking for a higher-priority Dolby marker, without retaining a box list.
+  for (let offset = 0; offset + 8 <= view.byteLength; offset++) {
+    const type = view.getUint32(offset + 4);
+    if (type !== DVCC && type !== DVVC && type !== DVWC && (type !== COLR || hdr)) continue;
+    const size = view.getUint32(offset);
+    if (size < 8 || offset + size > view.byteLength) continue;
+    const payload = offset + 8;
+    if (type !== COLR) {
+      // Even a short marker warrants caution. Never infer its profile from
+      // the next box or treat this hint as proof of a usable configuration.
+      return {
+        dynamicRange: 'Dolby Vision',
+        evidence: {
+          source: 'initialization-segment',
+          range: 'Dolby Vision',
+          detail: type === DVCC ? 'dvcC' : type === DVVC ? 'dvvC' : 'dvwC',
+        },
+        ...(size >= 11 ? { dolbyVisionProfile: view.getUint8(payload + 2) >> 1 } : {}),
+      };
     }
-    const colourPrimaries = readUint16(bytes, box.payloadOffset + 4);
-    const transferCharacteristics = readUint16(bytes, box.payloadOffset + 6);
+    // Both carry a four-byte type and three 16-bit values. nclx also
+    // requires the full-range byte within this box's declared boundary.
+    if (size < 18) continue;
+    const colourType = view.getUint32(payload);
+    if (colourType !== NCLC && !(colourType === NCLX && size >= 19)) continue;
+    const colourPrimaries = view.getUint16(payload + 4);
+    const transferCharacteristics = view.getUint16(payload + 6);
     if (
       colourPrimaries === 9 &&
       (transferCharacteristics === 16 || transferCharacteristics === 18)
     ) {
-      return {
+      hdr = {
         dynamicRange: 'HDR',
         evidence: {
           source: 'initialization-segment',
@@ -222,5 +195,5 @@ export function sniffBilibiliIsoBmffDynamicRange(
       };
     }
   }
-  return undefined;
+  return hdr;
 }

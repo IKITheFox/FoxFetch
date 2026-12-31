@@ -6,8 +6,13 @@ import type { YouTubeSelectionPlan } from './selection';
 import { youtubePreparationStages, type YouTubePreparationStage } from './preparation-stage';
 import { isYouTubeAddressRejection } from './sources/fresh-session';
 import { validateDownloadFilename } from '../downloads/download-target';
+import { validateYouTubeAllocatedFilename } from './allocated-filename';
 import type { YouTubeDirectoryAllocation } from './directory-output';
 import type { saveJournaledYouTubeDirectoryOutput } from './directory-save';
+import {
+  YouTubePreparationCleanupError,
+  type PrivatePreparationCleanup,
+} from './preparation-cleanup';
 
 type Preparation = Awaited<ReturnType<typeof prepareYouTubeDownload>>;
 export interface YouTubeExecutionRequest {
@@ -54,6 +59,7 @@ interface Entry {
   controller: AbortController;
   done: Promise<void>;
   prepared?: Preparation;
+  failedPreparationCleanup?: PrivatePreparationCleanup;
   cleaning?: Promise<void>;
   refreshed?: boolean;
   directoryKey?: string;
@@ -90,7 +96,23 @@ export class YouTubeOffscreenExecutor {
         request: Parameters<typeof saveJournaledYouTubeDirectoryOutput>[0],
       ) => Promise<YouTubeDirectoryAllocation | undefined>;
     } = {},
+    private readonly trackOperation: <T>(actual: Promise<T>) => Promise<T> = (actual) => actual,
   ) {}
+
+  /** Retained private output or an unresolved directory outcome requires its owner. */
+  readOwnedOutputCount(): number {
+    let count = 0;
+    for (const entry of this.entries.values()) {
+      if (
+        entry.prepared ||
+        entry.failedPreparationCleanup ||
+        entry.status.files.length > 0 ||
+        (entry.status.directory && !['verified', 'stopped'].includes(entry.status.directory.state))
+      )
+        count++;
+    }
+    return count;
+  }
 
   status(jobId: string): YouTubeExecutionStatus | undefined {
     const entry = this.entries.get(jobId);
@@ -119,7 +141,9 @@ export class YouTubeOffscreenExecutor {
     if (
       [...this.entries.values()].filter(
         (entry) =>
-          entry.prepared || ['preparing', 'canceling', 'ready'].includes(entry.status.state),
+          entry.prepared ||
+          entry.failedPreparationCleanup ||
+          ['preparing', 'canceling', 'ready'].includes(entry.status.state),
       ).length >= 2
     )
       throw new Error('JOB_BUSY');
@@ -213,18 +237,29 @@ export class YouTubeOffscreenExecutor {
         }
         entry.status.state = 'ready';
       } catch (error) {
+        const cleanupFailure = error instanceof YouTubePreparationCleanupError ? error : undefined;
+        const primary = cleanupFailure ? cleanupFailure.primaryError : error;
+        if (cleanupFailure) entry.failedPreparationCleanup = cleanupFailure.dispose;
         entry.status.state = controller.signal.aborted ? 'canceled' : 'failed';
         const message =
-          error instanceof MergeError && canTryAnotherFormat(error.detail.code)
-            ? error.detail.code
-            : error instanceof Error
-              ? error.message
+          primary instanceof MergeError && canTryAnotherFormat(primary.detail.code)
+            ? primary.detail.code
+            : primary instanceof Error
+              ? primary.message
               : '';
         entry.status.error = controller.signal.aborted
           ? 'DOWNLOAD_CANCELED'
           : /^[A-Z_0-9]{1,80}$/u.test(message)
             ? message
             : 'YOUTUBE_PREPARATION_FAILED';
+        if (cleanupFailure) {
+          // No ready files were returned. Retain the failed preparation's owner
+          // and retry only via explicit RELEASE, never silently on status/refresh.
+          entry.status.state = 'failed';
+          entry.status.primaryError = entry.status.error;
+          entry.status.error = 'TEMPORARY_CLEANUP_FAILED';
+          return;
+        }
         try {
           await this.clean(entry);
         } catch {
@@ -234,6 +269,7 @@ export class YouTubeOffscreenExecutor {
         }
       }
     });
+    this.trackOperation(entry.done);
     return this.status(request.jobId)!;
   }
 
@@ -266,6 +302,7 @@ export class YouTubeOffscreenExecutor {
       entry.status.state !== 'failed' ||
       !isYouTubeAddressRejection(entry.status.error) ||
       entry.prepared ||
+      entry.failedPreparationCleanup ||
       entry.cleaning ||
       entry.status.files.length
     )
@@ -297,6 +334,7 @@ export class YouTubeOffscreenExecutor {
 
   /** A bounded replacement only after a definite format failure and successful cleanup. */
   async nextFormat(request: YouTubeExecutionRequest): Promise<YouTubeExecutionStatus> {
+    request = structuredClone(request);
     const entry = this.entries.get(request.jobId);
     if (!entry) throw new Error('FORMAT_RETRY_UNAVAILABLE');
     await entry.done;
@@ -304,6 +342,7 @@ export class YouTubeOffscreenExecutor {
     const previous = JSON.parse(entry.planKey) as YouTubeSelectionPlan;
     if (
       request.plan.videoId !== previous.videoId ||
+      request.plan.mode !== previous.mode ||
       request.plan.video.width !== previous.video.width ||
       request.plan.video.height !== previous.video.height ||
       request.plan.video.fps !== previous.video.fps ||
@@ -321,12 +360,17 @@ export class YouTubeOffscreenExecutor {
       entry.status.state !== 'failed' ||
       !canTryAnotherFormat(entry.status.error) ||
       entry.status.files.length ||
+      entry.failedPreparationCleanup ||
       entry.status.directory ||
       entry.planKey === JSON.stringify(request.plan)
     )
       throw new Error('FORMAT_RETRY_UNAVAILABLE');
     await this.clean(entry);
-    if (entry.controller.signal.aborted || entry.releasing)
+    if (
+      this.entries.get(request.jobId) !== entry ||
+      entry.controller.signal.aborted ||
+      entry.releasing
+    )
       throw new Error('FORMAT_RETRY_UNAVAILABLE');
     this.entries.delete(request.jobId);
     try {
@@ -400,8 +444,59 @@ export class YouTubeOffscreenExecutor {
     const outputs = [...entry.prepared.files];
     const kinds = entry.status.files.map((file) => file.kind);
     const attempted = new Set<number>();
+    const requiresRetryPreflight =
+      !!retryAttempt &&
+      !this.dependencies.directorySave &&
+      !this.dependencies.directoryRetry &&
+      !this.dependencies.directoryRecheck;
+    let retryPreflightConfirmed = !requiresRetryPreflight;
     entry.directoryDone = Promise.resolve().then(async () => {
       try {
+        // The in-memory first SAVE supplies live unstarted authority, but its
+        // earlier attempted outputs must still be owned across both IDB tiers.
+        // A missing ready marker is never a fresh-install grant for RETRY.
+        if (requiresRetryPreflight) {
+          const { createPersistentYouTubeDirectoryJournal } =
+            await import('./directory-journal-store');
+          const persistence = createPersistentYouTubeDirectoryJournal();
+          try {
+            const records = await persistence.journal.readJob(jobId);
+            const receipts = [
+              ...(previous?.files ?? []).map((file) => ({ file, phase: 'verified' })),
+              ...(previous?.removed ?? []).map((file) => ({ file, phase: 'removed' })),
+            ];
+            if (
+              !previous ||
+              receipts.some(
+                ({ file, phase }) =>
+                  !records.some(
+                    (record) =>
+                      record.kind === file.kind &&
+                      record.phase === phase &&
+                      record.handleId === handleId &&
+                      record.size === file.size &&
+                      record.actualName === file.fileName &&
+                      record.requestedName === names[kinds.indexOf(file.kind)],
+                  ),
+              ) ||
+              (previous.unstarted ?? []).some((kind) => {
+                const record = records.find((r) => r.kind === kind);
+                return (
+                  record !== undefined &&
+                  (record.phase !== 'intent' ||
+                    record.actualName !== undefined ||
+                    record.handleId !== handleId ||
+                    record.requestedName !== names[kinds.indexOf(kind)] ||
+                    record.size !== outputs[kinds.indexOf(kind)]?.size)
+                );
+              })
+            )
+              throw new Error('DIRECTORY_RETRY_REJECTED');
+            retryPreflightConfirmed = true;
+          } finally {
+            await persistence.close();
+          }
+        }
         const save =
           this.dependencies.directorySave ??
           (async (request, file, signal) => {
@@ -432,7 +527,9 @@ export class YouTubeOffscreenExecutor {
             ? this.dependencies.directoryRecheck
             : removed
               ? this.dependencies.directoryRetry
-              : save;
+              : retryAttempt
+                ? this.dependencies.directorySave
+                : save;
           const perform =
             operation ??
             (async (
@@ -452,9 +549,28 @@ export class YouTubeOffscreenExecutor {
                     file,
                     options,
                   );
-                const record = (await persistence.journal.read()).find(
-                  (item) => item.jobId === jobId && item.kind === kind,
-                );
+                const record = await persistence.journal.get(jobId, kind);
+                if (!removed) {
+                  if (!previous?.unstarted?.includes(kind))
+                    throw new Error('DIRECTORY_RETRY_REJECTED');
+                  if (record) {
+                    if (
+                      record.handleId !== handleId ||
+                      record.requestedName !== request.requestedName ||
+                      record.size !== file.size
+                    )
+                      throw new Error('DIRECTORY_RETRY_REJECTED');
+                    return await adapter.resumeJournaledYouTubeDirectoryOutput(
+                      record,
+                      file,
+                      options,
+                    );
+                  }
+                  return await adapter.saveJournaledYouTubeDirectoryOutput(request, file, {
+                    ...options,
+                    allowInitialize: false,
+                  });
+                }
                 if (
                   !record ||
                   record.handleId !== handleId ||
@@ -477,21 +593,43 @@ export class YouTubeOffscreenExecutor {
             result.size !== file.size ||
             (retained &&
               result.fileName !== previous?.files.find((item) => item.kind === kind)?.fileName) ||
-            validateDownloadFilename(result.fileName) !== result.fileName
+            validateYouTubeAllocatedFilename(names[index]!, result.fileName) !== result.fileName
           )
             throw new Error('DIRECTORY_OUTPUT_MISMATCH');
           entry.status.directory!.files.push({ ...result, kind });
         }
         entry.status.directory!.state = 'verified';
       } catch (error) {
-        entry.status.directory!.state = 'unknown';
         const message = error instanceof Error ? error.message : '';
         entry.status.directory!.error = /^[A-Z_0-9]{1,80}$/u.test(message)
           ? message
           : 'DIRECTORY_SAVE_UNCONFIRMED';
         const directory = entry.status.directory!;
-        directory.unstarted = kinds.filter((_kind, index) => !attempted.has(index));
-        directory.removed = [];
+        if (!retryPreflightConfirmed) {
+          // A failed preflight has not proved that any historical output was
+          // unstarted. Preserve only the previous role observations, without
+          // presenting them as current ownership or granting another retry.
+          directory.state = 'unknown';
+          directory.files = (previous?.files ?? []).map((file) => ({ ...file }));
+          directory.removed = (previous?.removed ?? []).map((file) => ({ ...file }));
+          directory.unstarted = [...(previous?.unstarted ?? [])];
+          return;
+        }
+        const unattempted = kinds.filter((_kind, index) => !attempted.has(index));
+        directory.unstarted = retryAttempt
+          ? unattempted.filter((kind) => previous?.unstarted?.includes(kind))
+          : unattempted;
+        directory.removed = retryAttempt
+          ? (previous?.removed ?? [])
+              .filter((file) => unattempted.includes(file.kind))
+              .map((file) => ({ ...file }))
+          : [];
+        if (retryAttempt)
+          directory.files.push(
+            ...(previous?.files ?? [])
+              .filter((file) => unattempted.includes(file.kind))
+              .map((file) => ({ ...file })),
+          );
         try {
           const removed =
             this.dependencies.directoryRemoved ??
@@ -500,9 +638,7 @@ export class YouTubeOffscreenExecutor {
                 await import('./directory-journal-store');
               const persistence = createPersistentYouTubeDirectoryJournal();
               try {
-                const record = (await persistence.journal.read()).find(
-                  (r) => r.jobId === request.jobId && r.kind === request.kind,
-                );
+                const record = await persistence.journal.get(request.jobId, request.kind);
                 if (
                   record?.phase !== 'removed' ||
                   !record.actualName ||
@@ -537,7 +673,7 @@ export class YouTubeOffscreenExecutor {
               result &&
               result.handleId === handleId &&
               result.size === outputs[index]!.size &&
-              validateDownloadFilename(result.fileName) === result.fileName
+              validateYouTubeAllocatedFilename(names[index]!, result.fileName) === result.fileName
             )
               directory.removed.push({ ...result, kind });
           }
@@ -546,11 +682,14 @@ export class YouTubeOffscreenExecutor {
             outputs.length
           )
             directory.state = 'stopped';
+          else directory.state = 'unknown';
         } catch {
+          directory.state = 'unknown';
           /* Missing journal evidence retains unknown and its source. */
         }
       }
     });
+    this.trackOperation(entry.directoryDone);
     return this.status(jobId)!;
   }
 
@@ -612,7 +751,7 @@ export class YouTubeOffscreenExecutor {
           if (
             result.handleId !== handleId ||
             result.size !== file.size ||
-            validateDownloadFilename(result.fileName) !== result.fileName
+            validateYouTubeAllocatedFilename(names[index]!, result.fileName) !== result.fileName
           )
             throw new Error('DIRECTORY_OUTPUT_MISMATCH');
           entry.status.directory!.files.push({ ...result, kind });
@@ -626,6 +765,7 @@ export class YouTubeOffscreenExecutor {
           : 'DIRECTORY_SAVE_UNCONFIRMED';
       }
     });
+    this.trackOperation(entry.directoryDone);
     return this.status(jobId)!;
   }
 
@@ -644,6 +784,10 @@ export class YouTubeOffscreenExecutor {
       for (const file of entry.status.files)
         (this.dependencies.revokeUrl ?? URL.revokeObjectURL)(file.url);
       entry.status.files = [];
+      if (entry.failedPreparationCleanup) {
+        await entry.failedPreparationCleanup();
+        delete entry.failedPreparationCleanup;
+      }
       // Retain the owner if disposal fails so RELEASE can retry safely.
       if (entry.prepared) {
         await entry.prepared.dispose();
@@ -651,7 +795,7 @@ export class YouTubeOffscreenExecutor {
       }
     });
     try {
-      await entry.cleaning;
+      await this.trackOperation(entry.cleaning);
     } finally {
       delete entry.cleaning;
     }

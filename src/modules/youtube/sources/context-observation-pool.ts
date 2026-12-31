@@ -7,7 +7,7 @@ type Observation = ReturnType<typeof observeYouTubeSetupRequests>;
 export class YouTubeContextObservationPool {
   private entries = new Map<
     number,
-    { owner: Owner; observation: Observation; timer: ReturnType<typeof setTimeout> }
+    { owner: Owner; observation: Observation; expiresAt: number; timer: ReturnType<typeof setTimeout> }
   >();
   constructor(private observe = observeYouTubeSetupRequests) {}
 
@@ -20,25 +20,49 @@ export class YouTubeContextObservationPool {
   }
 
   clearAll() {
-    for (const id of this.entries.keys()) this.clear(id);
+    const failures: unknown[] = [];
+    for (const id of this.entries.keys()) {
+      try {
+        this.clear(id);
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length) throw failures[0];
   }
 
   warm(owner: Owner) {
-    const previous = this.entries.get(owner.tabId);
-    if (previous?.owner.documentId === owner.documentId && previous.owner.pageUrl === owner.pageUrl)
+    const identity = { ...owner };
+    const { tabId } = identity;
+    const previous = this.entries.get(tabId);
+    if (
+      previous?.owner.documentId === identity.documentId &&
+      previous.owner.pageUrl === identity.pageUrl &&
+      previous.expiresAt > Date.now()
+    )
       return;
-    this.clear(owner.tabId);
+    this.clear(tabId);
     // Cap total sensitive memory as well as each observer's request count.
     if (this.entries.size >= 4) this.clear(this.entries.keys().next().value!);
-    const observation = this.observe(owner);
-    const timer = setTimeout(() => this.clear(owner.tabId), 120_000);
-    this.entries.set(owner.tabId, { owner: { ...owner }, observation, timer });
+    const observation = this.observe({ ...identity });
+    const entry = {
+      owner: identity,
+      observation,
+      expiresAt: Date.now() + 120_000,
+      timer: setTimeout(() => {
+        if (this.entries.get(tabId) === entry) this.clear(tabId);
+      }, 120_000),
+    };
+    this.entries.set(tabId, entry);
   }
 
   take(owner: Owner): Observation | undefined {
     const entry = this.entries.get(owner.tabId);
     if (!entry) return;
-    if (entry.owner.documentId !== owner.documentId || entry.owner.pageUrl !== owner.pageUrl) {
+    if (
+      entry.expiresAt <= Date.now() ||
+      entry.owner.documentId !== owner.documentId || entry.owner.pageUrl !== owner.pageUrl
+    ) {
       this.clear(owner.tabId);
       return;
     }

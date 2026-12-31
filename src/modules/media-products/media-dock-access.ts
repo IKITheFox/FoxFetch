@@ -1,6 +1,11 @@
 import { budgetedSessionStorage } from '../storage/session-budget';
 import type { MediaDockProductDownloadMode } from '../../shared/types';
 import type { MediaProduct } from './media-products';
+import {
+  createMediaDockGrantObservationOwner,
+  type MediaDockGrantObservationHandle,
+  type MediaDockGrantObservationRead,
+} from './media-dock-grant-observation';
 
 export const MEDIA_DOCK_TOKEN_TTL_MS = 90_000;
 const MAX_GRANTS_PER_TAB = 64;
@@ -46,9 +51,16 @@ export type MediaDockProductPermissionRequest = Pick<
 >;
 
 export interface MediaDockGrantStorage {
+  getNativeKeys?(): Promise<string[] | undefined>;
+  getKeys?(): Promise<string[]>;
   get(keys?: string | string[] | null): Promise<Record<string, unknown>>;
   set(items: Record<string, unknown>): Promise<void>;
   remove(keys: string | string[]): Promise<void>;
+}
+
+interface PendingGrantOperation {
+  revoked: boolean;
+  settled: Promise<void>;
 }
 
 export interface MediaDockPermissionMessageLike {
@@ -130,6 +142,15 @@ export class MediaDockProductGrantBroker {
   private readonly activeContexts = new Map<number, MediaDockProductGrantContext>();
   private readonly issuedGrants = new Map<string, MediaDockProductGrant>();
   private readonly permissionClaims = new Set<string>();
+  private readonly pendingOperations = new Map<number, Set<PendingGrantOperation>>();
+  private readonly clearBarriers = new Map<number, Promise<void>>();
+  private readonly issuanceTails = new Map<number, Promise<void>>();
+  private historyGrantGeneration = 0;
+  private historyGrantActive = 0;
+  private historyGrantKnown = true;
+  private historyGrantObservationAttempted = false;
+  private historyGrantObservationOwner:
+    ReturnType<typeof createMediaDockGrantObservationOwner> | undefined;
 
   constructor(
     private readonly storage: MediaDockGrantStorage = budgetedSessionStorage,
@@ -137,22 +158,187 @@ export class MediaDockProductGrantBroker {
     private readonly createToken: () => string = () => crypto.randomUUID(),
   ) {}
 
+  /** Local opaque evidence only. No grant is issued, pruned, renewed or consumed. */
+  async observeHistoryGrantDomain(
+    tabId: number,
+    read: MediaDockGrantObservationRead,
+  ): Promise<MediaDockGrantObservationHandle | undefined> {
+    try {
+      if (!this.historyGrantObservationAttempted) {
+        this.historyGrantObservationAttempted = true;
+        this.historyGrantObservationOwner = createMediaDockGrantObservationOwner(
+          () => ({
+            generation: this.historyGrantGeneration,
+            active: this.historyGrantActive,
+            known: this.historyGrantKnown,
+            contexts: this.activeContexts,
+            grants: this.issuedGrants,
+            claims: this.permissionClaims,
+            consuming: this.consumingTokens,
+            pending: this.pendingOperations,
+            clearing: this.clearBarriers,
+          }),
+          this.storage,
+          () => this.now(),
+        );
+      }
+      return await this.historyGrantObservationOwner?.observe(tabId, read);
+    } catch {
+      return undefined;
+    }
+  }
+
+  isHistoryGrantObservationCurrent(handle: unknown): boolean {
+    return this.historyGrantObservationOwner?.current(handle) ?? false;
+  }
+
+  sameHistoryGrantObservation(left: unknown, right: unknown): boolean {
+    return this.historyGrantObservationOwner?.same(left, right) ?? false;
+  }
+
+  releaseHistoryGrantObservation(handle: unknown): void {
+    this.historyGrantObservationOwner?.release(handle);
+  }
+
+  /** The owning Worker can bind an admitted tab publication to the actual
+   * current grant context without creating or refreshing a grant. */
+  readHistoryContextIdentity(
+    expected: MediaDockProductGrantContext,
+    tokens?: readonly string[],
+  ): object | undefined {
+    if (!this.historyGrantKnown || this.historyGrantActive !== 0) return;
+    const current = this.activeContexts.get(expected.tabId);
+    if (!current || !sameContext(current, expected)) return;
+    if (tokens) {
+      const now = this.now();
+      if (!Number.isSafeInteger(now) || now < 0 || tokens.length > MAX_GRANTS_PER_TAB) return;
+      for (const token of tokens) {
+        const grant = this.issuedGrants.get(token);
+        if (
+          !grant ||
+          !sameContext(grant, current) ||
+          grant.issuedAt > now ||
+          grant.expiresAt <= now ||
+          this.permissionClaims.has(token)
+        )
+          return;
+      }
+    }
+    return current;
+  }
+
+  private beginHistoryGrantOperation(): boolean {
+    try {
+      if (
+        !this.historyGrantKnown ||
+        this.historyGrantActive >= 512 ||
+        this.historyGrantGeneration >= 9007199254740990
+      ) {
+        this.historyGrantKnown = false;
+        return false;
+      }
+      this.historyGrantGeneration++;
+      this.historyGrantActive++;
+      return true;
+    } catch {
+      this.historyGrantKnown = false;
+      return false;
+    }
+  }
+
+  private endHistoryGrantOperation(charged: boolean): void {
+    try {
+      if (!charged || !this.historyGrantKnown) return;
+      if (this.historyGrantActive <= 0 || this.historyGrantGeneration >= 9007199254740990) {
+        this.historyGrantKnown = false;
+        return;
+      }
+      this.historyGrantGeneration++;
+      this.historyGrantActive--;
+    } catch {
+      this.historyGrantKnown = false;
+    }
+  }
+
   async issue(input: MediaDockProductGrantInput): Promise<string> {
-    this.activateContext(input);
-    await this.pruneAndEnforceLimit(input.tabId);
+    return (await this.issueMany([input]))[0]!;
+  }
+
+  async issueMany(inputs: readonly MediaDockProductGrantInput[]): Promise<string[]> {
+    if (inputs.length === 0) return [];
+    // Every option in a published snapshot needs a live grant. Splitting an
+    // oversized snapshot lets parallel reservations consume the same space.
+    if (inputs.length > MAX_GRANTS_PER_TAB) throw new RangeError('MEDIA_DOCK_GRANT_BATCH_LIMIT');
+    const observation = this.beginHistoryGrantOperation();
+    try {
+      // Do not retain caller-owned identity or arrays across a storage boundary.
+      const snapshots: MediaDockProductGrantInput[] = inputs.map((input) => ({
+        tabId: input.tabId,
+        pageUrl: input.pageUrl,
+        mediaEpoch: input.mediaEpoch,
+        mediaIdentity: input.mediaIdentity,
+        snapshotRevision: input.snapshotRevision,
+        productId: input.productId,
+        ...(input.qualityId == null ? {} : { qualityId: input.qualityId }),
+        allowedModes: [...new Set(input.allowedModes)],
+        permissionModes: [...new Set(input.permissionModes)],
+      }));
+      const context = snapshots[0]!;
+      if (!snapshots.every((snapshot) => sameContext(context, snapshot)))
+        throw new Error('下载选项必须属于同一个页面快照');
+      const { tabId } = context;
+      this.activateContext(context);
+      return this.runForTab(tabId, (assertCurrent) => this.enqueueIssuance(tabId, async () => {
+        assertCurrent();
+        const written = await this.persistGrants(tabId, snapshots, assertCurrent);
+        try {
+          assertCurrent();
+        } catch (error) {
+          return this.discardGrantWrites(written.map((grant) => storageKey(grant.token)), error);
+        }
+        for (const grant of written) this.issuedGrants.set(grant.token, grant);
+        return written.map((grant) => grant.token);
+      }));
+    } finally {
+      this.endHistoryGrantOperation(observation);
+    }
+  }
+
+  private enqueueIssuance<T>(tabId: number, write: () => Promise<T>): Promise<T> {
+    const result = (this.issuanceTails.get(tabId) ?? Promise.resolve()).then(write);
+    const settled = result.then(() => undefined, () => undefined);
+    this.issuanceTails.set(tabId, settled);
+    void settled.then(() => {
+      if (this.issuanceTails.get(tabId) === settled) this.issuanceTails.delete(tabId);
+    });
+    return result;
+  }
+
+  private async persistGrants(
+    tabId: number,
+    snapshots: readonly MediaDockProductGrantInput[],
+    assertCurrent: () => void,
+  ): Promise<MediaDockProductGrant[]> {
+    await this.pruneAndEnforceLimit(tabId, snapshots.length, assertCurrent);
+    assertCurrent();
     const issuedAt = this.now();
-    const token = this.createToken();
-    const grant: MediaDockProductGrant = {
-      ...input,
-      allowedModes: [...new Set(input.allowedModes)],
-      permissionModes: [...new Set(input.permissionModes)],
-      token,
-      issuedAt,
-      expiresAt: issuedAt + MEDIA_DOCK_TOKEN_TTL_MS,
-    };
-    await this.storage.set({ [storageKey(token)]: grant });
-    this.issuedGrants.set(token, grant);
-    return token;
+    const grants = snapshots.map((snapshot) => ({
+      ...snapshot, token: this.createToken(), issuedAt, expiresAt: issuedAt + MEDIA_DOCK_TOKEN_TTL_MS,
+    }));
+    const writes = Object.fromEntries(grants.map((grant) => [storageKey(grant.token), grant]));
+    const keys = Object.keys(writes);
+    if (keys.length !== grants.length) throw new Error('下载授权编号重复');
+    try {
+      await this.storage.set(writes);
+    } catch (error) {
+      return this.discardGrantWrites(keys, error);
+    }
+    return grants;
+  }
+
+  private async discardGrantWrites(keys: string[], error: unknown): Promise<never> {
+    if (keys.length) await this.storage.remove(keys);
+    throw error;
   }
 
   /**
@@ -161,15 +347,27 @@ export class MediaDockProductGrantBroker {
    * chrome.permissions.request(), which must retain the original user gesture.
    */
   activateContext(context: MediaDockProductGrantContext): void {
-    const next = { ...context };
-    const previous = this.activeContexts.get(context.tabId);
-    this.activeContexts.set(context.tabId, next);
-    if (!previous || sameContext(previous, next)) return;
-    for (const [token, grant] of this.issuedGrants) {
-      if (grant.tabId === context.tabId) {
-        this.issuedGrants.delete(token);
-        this.permissionClaims.delete(token);
+    const observation = this.beginHistoryGrantOperation();
+    try {
+      const next = {
+        tabId: context.tabId,
+        pageUrl: context.pageUrl,
+        mediaEpoch: context.mediaEpoch,
+        mediaIdentity: context.mediaIdentity,
+        snapshotRevision: context.snapshotRevision,
+      };
+      const previous = this.activeContexts.get(context.tabId);
+      if (previous && sameContext(previous, next)) return;
+      this.activeContexts.set(context.tabId, next);
+      this.revokePending(context.tabId);
+      for (const [token, grant] of this.issuedGrants) {
+        if (grant.tabId === context.tabId) {
+          this.issuedGrants.delete(token);
+          this.permissionClaims.delete(token);
+        }
       }
+    } finally {
+      this.endHistoryGrantOperation(observation);
     }
   }
 
@@ -179,107 +377,206 @@ export class MediaDockProductGrantBroker {
    * replayed live tokens fail closed. Persisted grants are checked by consume().
    */
   claimPermissionRequest(token: string, request: MediaDockProductPermissionRequest): boolean {
-    const grant = this.issuedGrants.get(token);
-    const context = grant ? this.activeContexts.get(grant.tabId) : undefined;
-    if (
-      !grant ||
-      !context ||
-      grant.expiresAt <= this.now() ||
-      this.permissionClaims.has(token) ||
-      !sameContext(grant, context) ||
-      grant.tabId !== request.tabId ||
-      grant.pageUrl !== request.pageUrl ||
-      !grant.allowedModes.includes(request.mode) ||
-      !grant.permissionModes.includes(request.mode)
-    ) {
-      if (grant?.expiresAt != null && grant.expiresAt <= this.now()) {
-        this.issuedGrants.delete(token);
-        this.permissionClaims.delete(token);
+    const observation = this.beginHistoryGrantOperation();
+    try {
+      const grant = this.issuedGrants.get(token);
+      const context = grant ? this.activeContexts.get(grant.tabId) : undefined;
+      if (
+        !grant ||
+        !context ||
+        grant.expiresAt <= this.now() ||
+        this.permissionClaims.has(token) ||
+        !sameContext(grant, context) ||
+        grant.tabId !== request.tabId ||
+        grant.pageUrl !== request.pageUrl ||
+        !grant.allowedModes.includes(request.mode) ||
+        !grant.permissionModes.includes(request.mode)
+      ) {
+        if (grant?.expiresAt != null && grant.expiresAt <= this.now()) {
+          this.issuedGrants.delete(token);
+          this.permissionClaims.delete(token);
+        }
+        return false;
       }
-      return false;
+      this.permissionClaims.add(token);
+      return true;
+    } finally {
+      this.endHistoryGrantOperation(observation);
     }
-    this.permissionClaims.add(token);
-    return true;
   }
 
   async consume(
     token: string,
     request: MediaDockProductGrantRequest,
   ): Promise<MediaDockProductGrant> {
-    if (this.consumingTokens.has(token)) throw new Error('资源操作正在处理中，请勿重复点击');
-    this.consumingTokens.add(token);
+    const observation = this.beginHistoryGrantOperation();
     try {
-      const key = storageKey(token);
-      const grantValue = (await this.storage.get(key))[key];
-      const grant = isGrant(grantValue) ? grantValue : undefined;
-      await this.storage.remove(key);
-      this.issuedGrants.delete(token);
-      this.permissionClaims.delete(token);
-      if (!grant || grant.expiresAt <= this.now()) {
-        throw new Error('资源操作已过期，请刷新常规下载列表');
+      const snapshot = { ...request };
+      if (this.consumingTokens.has(token)) throw new Error('资源操作正在处理中，请勿重复点击');
+      this.consumingTokens.add(token);
+      try {
+        return await this.runForTab(snapshot.tabId, async (assertCurrent) => {
+          const key = storageKey(token);
+          const grantValue = (await this.storage.get(key))[key];
+          const grant = isGrant(grantValue) && grantValue.token === token ? grantValue : undefined;
+          await this.storage.remove(key);
+          this.issuedGrants.delete(token);
+          this.permissionClaims.delete(token);
+          assertCurrent();
+          if (!grant || grant.expiresAt <= this.now()) {
+            throw new Error('资源操作已过期，请刷新常规下载列表');
+          }
+          const context = this.activeContexts.get(snapshot.tabId);
+          if (!sameContext(grant, snapshot) || (context && !sameContext(grant, context))) {
+            throw new Error('页面或播放器已变化，请刷新常规下载列表');
+          }
+          if (!grant.allowedModes.includes(snapshot.mode)) {
+            throw new Error('当前成品不支持所选下载内容');
+          }
+          return {
+            ...grant,
+            allowedModes: [...grant.allowedModes],
+            permissionModes: [...grant.permissionModes],
+          };
+        });
+      } finally {
+        this.consumingTokens.delete(token);
       }
-      if (
-        grant.tabId !== request.tabId ||
-        grant.pageUrl !== request.pageUrl ||
-        grant.mediaEpoch !== request.mediaEpoch ||
-        grant.mediaIdentity !== request.mediaIdentity ||
-        grant.snapshotRevision !== request.snapshotRevision
-      ) {
-        throw new Error('页面或播放器已变化，请刷新常规下载列表');
-      }
-      if (!grant.allowedModes.includes(request.mode)) {
-        throw new Error('当前成品不支持所选下载内容');
-      }
-      return {
-        ...grant,
-        allowedModes: [...grant.allowedModes],
-        permissionModes: [...grant.permissionModes],
-      };
     } finally {
-      this.consumingTokens.delete(token);
+      this.endHistoryGrantOperation(observation);
     }
   }
 
   async clearTab(tabId: number): Promise<void> {
-    this.activeContexts.delete(tabId);
-    for (const [token, grant] of this.issuedGrants) {
-      if (grant.tabId === tabId) {
-        this.issuedGrants.delete(token);
-        this.permissionClaims.delete(token);
+    const observation = this.beginHistoryGrantOperation();
+    try {
+      this.activeContexts.delete(tabId);
+      this.revokePending(tabId);
+      for (const [token, grant] of this.issuedGrants) {
+        if (grant.tabId === tabId) {
+          this.issuedGrants.delete(token);
+          this.permissionClaims.delete(token);
+        }
       }
+      const previous = this.clearBarriers.get(tabId);
+      const pending = [...(this.pendingOperations.get(tabId) ?? [])];
+      const clearing = (async () => {
+        // A failed earlier clear may be retried, but must not race this one.
+        await previous?.catch(() => undefined);
+        await Promise.all(pending.map((operation) => operation.settled));
+        const records = await this.readAll();
+        const keys = records.filter(([, grant]) => grant.tabId === tabId).map(([key]) => key);
+        if (keys.length > 0) await this.storage.remove(keys);
+      })();
+      this.clearBarriers.set(tabId, clearing);
+      try {
+        await clearing;
+      } finally {
+        if (this.clearBarriers.get(tabId) === clearing) this.clearBarriers.delete(tabId);
+      }
+    } finally {
+      this.endHistoryGrantOperation(observation);
     }
-    const records = await this.readAll();
-    const keys = records.filter(([, grant]) => grant.tabId === tabId).map(([key]) => key);
-    if (keys.length > 0) await this.storage.remove(keys);
+  }
+
+  private revokePending(tabId: number): void {
+    const observation = this.beginHistoryGrantOperation();
+    try {
+      for (const operation of this.pendingOperations.get(tabId) ?? []) operation.revoked = true;
+    } finally {
+      this.endHistoryGrantOperation(observation);
+    }
+  }
+
+  private runForTab<T>(
+    tabId: number,
+    action: (assertCurrent: () => void) => Promise<T>,
+  ): Promise<T> {
+    const observation = this.beginHistoryGrantOperation();
+    try {
+      const barrier = this.clearBarriers.get(tabId);
+      const operations = this.pendingOperations.get(tabId) ?? new Set<PendingGrantOperation>();
+      this.pendingOperations.set(tabId, operations);
+      const operation: PendingGrantOperation = { revoked: false, settled: Promise.resolve() };
+      operations.add(operation);
+      const assertCurrent = () => {
+        if (operation.revoked) throw new Error('页面或播放器已变化，请刷新常规下载列表');
+      };
+      // Only a preceding clear blocks a new operation. Independent publications
+      // and other tabs retain their concurrency and existing quality choices.
+      const result = Promise.resolve().then(async () => {
+        await barrier;
+        assertCurrent();
+        return action(assertCurrent);
+      });
+      operation.settled = result
+        .then(
+          () => undefined,
+          () => undefined,
+        )
+        .then(() => {
+          try {
+            operations.delete(operation);
+            if (operations.size === 0 && this.pendingOperations.get(tabId) === operations) {
+              this.pendingOperations.delete(tabId);
+            }
+          } finally {
+            this.endHistoryGrantOperation(observation);
+          }
+        });
+      return result;
+    } catch (error) {
+      this.endHistoryGrantOperation(observation);
+      throw error;
+    }
   }
 
   private async readAll(): Promise<Array<[string, MediaDockProductGrant]>> {
+    if (this.storage.getKeys) {
+      const keys = (await this.storage.getKeys()).filter((key) => key.startsWith(STORAGE_PREFIX));
+      const records: Array<[string, MediaDockProductGrant]> = [];
+      for (let offset = 0; offset < keys.length; offset += 32) {
+        const values = await this.storage.get(keys.slice(offset, offset + 32));
+        for (const [key, value] of Object.entries(values)) {
+          if (key.startsWith(STORAGE_PREFIX) && isGrant(value)) records.push([key, value]);
+        }
+      }
+      return records;
+    }
     const values = await this.storage.get(null);
     return Object.entries(values).flatMap(([key, value]) =>
       key.startsWith(STORAGE_PREFIX) && isGrant(value) ? [[key, value]] : [],
     );
   }
 
-  private async pruneAndEnforceLimit(tabId: number): Promise<void> {
-    const currentTime = this.now();
-    const records = await this.readAll();
-    const expired = records
-      .filter(([, grant]) => grant.expiresAt <= currentTime)
-      .map(([key]) => key);
-    const candidates = records
-      .filter(([, grant]) => grant.expiresAt > currentTime && grant.tabId === tabId)
-      .sort(([, left], [, right]) => left.issuedAt - right.issuedAt);
-    const excess = candidates
-      .slice(0, Math.max(0, candidates.length - MAX_GRANTS_PER_TAB + 1))
-      .map(([key]) => key);
-    const removals = [...new Set([...expired, ...excess])];
-    if (removals.length > 0) {
-      for (const key of removals) {
-        const token = key.slice(STORAGE_PREFIX.length);
-        this.issuedGrants.delete(token);
-        this.permissionClaims.delete(token);
+  private async pruneAndEnforceLimit(
+    tabId: number, reservation: number, assertCurrent: () => void,
+  ): Promise<void> {
+    const observation = this.beginHistoryGrantOperation();
+    try {
+      const currentTime = this.now();
+      const records = await this.readAll();
+      assertCurrent();
+      const expired = records
+        .filter(([, grant]) => grant.expiresAt <= currentTime)
+        .map(([key]) => key);
+      const candidates = records
+        .filter(([, grant]) => grant.expiresAt > currentTime && grant.tabId === tabId)
+        .sort(([, left], [, right]) => left.issuedAt - right.issuedAt);
+      const excess = candidates
+        .slice(0, Math.max(0, candidates.length - MAX_GRANTS_PER_TAB + reservation))
+        .map(([key]) => key);
+      const removals = [...new Set([...expired, ...excess])];
+      if (removals.length > 0) {
+        for (const key of removals) {
+          const token = key.slice(STORAGE_PREFIX.length);
+          this.issuedGrants.delete(token);
+          this.permissionClaims.delete(token);
+        }
+        await this.storage.remove(removals);
       }
-      await this.storage.remove(removals);
+    } finally {
+      this.endHistoryGrantOperation(observation);
     }
   }
 }

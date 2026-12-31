@@ -1,6 +1,25 @@
 import { mergeError } from './errors';
 import type { CompletedRemux, MergeContainer } from './types';
 
+/** Exact equality for packet payloads and saved-file readback, without copying. */
+export function equalMergeBytes(left: Uint8Array, right: Uint8Array): boolean {
+  const length = left.byteLength;
+  if (length !== right.byteLength) return false;
+  let offset = 0;
+  if (length >= 256) {
+    const a = new DataView(left.buffer, left.byteOffset, length);
+    const b = new DataView(right.buffer, right.byteOffset, length);
+    const limit = length - length % 4;
+    for (; offset < limit; offset += 4) {
+      if (a.getUint32(offset, true) !== b.getUint32(offset, true)) return false;
+    }
+  }
+  for (; offset < length; offset++) {
+    if (left[offset] !== right[offset]) return false;
+  }
+  return true;
+}
+
 const CONTAINER_METADATA = {
   mp4: { extension: '.mp4', mimeType: 'video/mp4' },
   webm: { extension: '.webm', mimeType: 'video/webm' },
@@ -44,32 +63,59 @@ export async function prepareVerifiedMergeDownloadBlob(
   file: Blob,
   result: CompletedRemux,
 ): Promise<Blob> {
-  const metadata = CONTAINER_METADATA[result.plan.container];
+  const requireVerified = () => {
+    if (result?.status !== 'completed' || result.verification?.valid !== true ||
+        result.plan?.mode !== 'packet-copy') {
+      throw mergeError('OUTPUT_VERIFY_FAILED', '未收到已验证的合并文件。', {
+        reason: 'OUTPUT_READBACK_FAILED',
+        stage: 'verify-output',
+        canDownloadSeparately: true,
+      });
+    }
+  };
+  requireVerified();
+  const { container, extension, mimeType } = result.plan;
+  const sizeBytes = result.verification.sizeBytes;
+  const metadata = CONTAINER_METADATA[container];
   if (
-    !metadata ||
-    result.plan.extension !== metadata.extension ||
-    result.plan.mimeType !== metadata.mimeType
+    !Object.hasOwn(CONTAINER_METADATA, container) || !metadata ||
+    extension !== metadata.extension ||
+    mimeType !== metadata.mimeType
   ) {
     throw mergeError('OUTPUT_SIGNATURE_MISMATCH', '合并结果的容器、扩展名与 MIME 类型不一致。');
   }
 
   if (
-    !Number.isSafeInteger(result.verification.sizeBytes) ||
-    result.verification.sizeBytes <= 0 ||
-    file.size !== result.verification.sizeBytes
+    !Number.isSafeInteger(sizeBytes) ||
+    sizeBytes <= 0 ||
+    file.size !== sizeBytes
   ) {
     throw mergeError('OUTPUT_SIZE_MISMATCH', '合并输出大小与验证结果不一致。');
   }
 
   const header = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+  // Do not combine an earlier MIME decision with a later container/size
+  // revision while the private header read is pending. Reject the changed
+  // verification rather than publishing a Blob with mixed-version metadata.
+  requireVerified();
+  if (header.byteLength !== Math.min(sizeBytes, 16) ||
+      file.size !== sizeBytes || result.verification.sizeBytes !== sizeBytes)
+    throw mergeError('OUTPUT_SIZE_MISMATCH', '读取期间合并输出的验证大小发生变化。');
+  if (
+    result.plan.container !== container ||
+    result.plan.extension !== extension ||
+    result.plan.mimeType !== mimeType
+  ) {
+    throw mergeError('OUTPUT_SIGNATURE_MISMATCH', '读取期间合并输出的容器信息发生变化。');
+  }
   const validSignature =
-    result.plan.container === 'mp4' ? hasMp4Signature(header) : hasEbmlSignature(header);
+    container === 'mp4' ? hasMp4Signature(header) : hasEbmlSignature(header);
   if (!validSignature) {
     throw mergeError('OUTPUT_SIGNATURE_MISMATCH', '合并输出的文件头与目标容器不一致。');
   }
 
-  const typed = file.slice(0, file.size, metadata.mimeType);
-  if (typed.size !== file.size || typed.type !== metadata.mimeType) {
+  const typed = file.slice(0, sizeBytes, metadata.mimeType);
+  if (typed.size !== sizeBytes || typed.type !== metadata.mimeType) {
     throw mergeError('OUTPUT_SIGNATURE_MISMATCH', '无法为已验证媒体建立正确的下载 MIME 类型。');
   }
   return typed;

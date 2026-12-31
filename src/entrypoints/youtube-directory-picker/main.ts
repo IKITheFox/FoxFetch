@@ -9,17 +9,19 @@ import { startDirectoryPickerTheme } from '../directory-picker/theme';
 import type { ApiResponse } from '../../shared/types';
 import { getLastVideoDirectory } from '../../modules/jobs/path-policy';
 
-void startDirectoryPickerTheme().then((dispose) =>
-  window.addEventListener('pagehide', dispose, { once: true }),
-);
+void startDirectoryPickerTheme().catch(() => {
+  console.warn('FoxFetch directory appearance could not be initialized.');
+});
 const nonce = new URLSearchParams(location.search).get('nonce') ?? '';
 const choose = document.getElementById('choose') as HTMLButtonElement;
 const status = document.getElementById('status')!;
 const store = new ExtensionDirectoryHandleStore();
+let closing = false;
 window.addEventListener(
   'pagehide',
   () => {
-    void store.close();
+    closing = true;
+    void store.close().catch(() => undefined);
   },
   { once: true },
 );
@@ -34,6 +36,7 @@ async function send<T>(type: string): Promise<T> {
 }
 void send<{ sessionId: string; handleId: string }>('VERIFY_YOUTUBE_DIRECTORY_PICKER')
   .then(async (value) => {
+    if (closing) return;
     if (
       !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(
         value.sessionId,
@@ -43,7 +46,9 @@ void send<{ sessionId: string; handleId: string }>('VERIFY_YOUTUBE_DIRECTORY_PIC
       throw new Error(uiText('E0266'));
     context = value;
     const previous = await getLastVideoDirectory();
+    if (closing) return;
     previousHandle = previous ? (await store.get(previous.handleId))?.handle : undefined;
+    if (closing) return;
     if (previousHandle) status.textContent = uiText('E0530', { p1: previousHandle.name });
     choose.disabled = false;
     if (!previousHandle) status.textContent = uiText('E0531');
@@ -52,16 +57,19 @@ void send<{ sessionId: string; handleId: string }>('VERIFY_YOUTUBE_DIRECTORY_PIC
       reuse.textContent = uiText('E0532', { p1: previousHandle.name });
       choose.before(reuse);
       reuse.addEventListener('click', async () => {
-        if (!context || pending || !previousHandle) return;
+        if (closing || !context || pending || !previousHandle) return;
         pending = true;
         reuse.disabled = choose.disabled = true;
         try {
           if ((await verifyDirectoryPermission(previousHandle, { request: true })) !== 'granted')
             throw new Error(uiText('E0533'));
+          if (closing) return;
           await store.save(context.handleId, previousHandle);
+          if (closing) return;
           await send('CONFIRM_YOUTUBE_DIRECTORY_PICKER');
           window.close();
         } catch (error) {
+          if (closing) return;
           status.textContent = error instanceof Error ? error.message : uiText('E0534');
           pending = false;
           reuse.disabled = choose.disabled = false;
@@ -70,11 +78,12 @@ void send<{ sessionId: string; handleId: string }>('VERIFY_YOUTUBE_DIRECTORY_PIC
     }
   })
   .catch(() => {
+    if (closing) return;
     status.textContent = uiText('E0529');
   });
 
 choose.addEventListener('click', async () => {
-  if (!context || pending) return;
+  if (closing || !context || pending) return;
   const picker = (
     window as Window & {
       showDirectoryPicker?: (options: {
@@ -98,11 +107,14 @@ choose.addEventListener('click', async () => {
       mode: 'readwrite',
       startIn: (previousHandle as FileSystemHandle | undefined) ?? 'downloads',
     });
+    if (closing) return;
     await store.save(context.handleId, handle as unknown as FileSystemDirectoryHandleLike);
+    if (closing) return;
     status.textContent = uiText('E0537');
     await send('CONFIRM_YOUTUBE_DIRECTORY_PICKER');
     window.close();
   } catch (error) {
+    if (closing) return;
     if (error instanceof DOMException && error.name === 'AbortError') {
       status.textContent = uiText('E0538');
       pending = false;
@@ -113,8 +125,13 @@ choose.addEventListener('click', async () => {
     }
   }
 });
-async function close() {
-  await send('CANCEL_YOUTUBE_DIRECTORY_PICKER').catch(() => undefined);
+function close() {
+  if (closing) return;
+  closing = true;
+  pending = true;
+  choose.disabled = true;
+  // Window removal is independently authoritative for the pending popup grant.
+  void send('CANCEL_YOUTUBE_DIRECTORY_PICKER').catch(() => undefined);
   window.close();
 }
 document.getElementById('close')!.addEventListener('click', () => {

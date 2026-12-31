@@ -4,6 +4,16 @@ interface PacketTime {
   timestamp: number;
   duration: number;
 }
+
+export function validMediaDuration(seconds: number | null): boolean {
+  return seconds === null || (Number.isFinite(seconds) && seconds >= 0);
+}
+
+export function validPacketTime(packet: PacketTime): boolean {
+  return Number.isFinite(packet.timestamp) && Number.isFinite(packet.duration) &&
+    packet.duration >= 0 && Number.isFinite(packet.timestamp + packet.duration);
+}
+
 export interface PacketTimeContext {
   track: 'video' | 'audio';
   packetIndex: number;
@@ -28,14 +38,9 @@ export function packetTimelineMismatch(
     (!context.outputUsesEditList ||
       (Number.isSafeInteger(context.outputMovieTimescale) &&
         Number(context.outputMovieTimescale) > 0));
-  const finite = [
-    source.timestamp,
-    output.timestamp,
-    source.duration,
-    output.duration,
-    context.originSeconds,
-    normalized,
-  ].every(Number.isFinite);
+  const finite = validPacketTime(source) && validPacketTime(output) &&
+    Number.isFinite(context.originSeconds) && Number.isFinite(normalized) &&
+    Number.isFinite(normalized + source.duration);
   // The muxer rounds DTS and (for video) composition offsets separately. An
   // edit's movie-clock duration is then rounded to the track clock by the
   // demuxer. Duration is the difference of adjacent presentation timestamps;
@@ -65,7 +70,7 @@ export function packetTimelineMismatch(
   const durationDelta = output.duration - source.duration;
   const mismatch = !validTimebase
     ? 'timebase'
-    : !finite || source.duration < 0 || output.duration < 0
+    : !finite
       ? 'non-finite'
       : Math.abs(timestampDelta) > timestampTolerance
         ? 'timestamp'

@@ -1,5 +1,7 @@
 import type { MergeFailureCode, MergeFailureDetail } from './types';
 
+const createdErrors = new WeakSet<MergeError>();
+
 export class MergeError extends Error {
   readonly detail: MergeFailureDetail;
 
@@ -7,6 +9,7 @@ export class MergeError extends Error {
     super(detail.message, options);
     this.name = 'MergeError';
     this.detail = detail;
+    createdErrors.add(this);
   }
 }
 
@@ -49,10 +52,19 @@ export function mergeError(
 }
 
 export function normalizeMergeError(error: unknown): MergeError {
-  if (error instanceof MergeError) return error;
-  // Abort/OPFS errors may cross Window, Worker or test DOM realms.
-  const exceptionName =
-    error && typeof error === 'object' && 'name' in error ? error.name : undefined;
+  // A rejected operation may supply any value, including a revoked proxy.
+  // A matching prototype alone does not establish a structured failure.
+  if (error && typeof error === 'object' && createdErrors.has(error as MergeError))
+    return error as MergeError;
+  let exceptionName: unknown;
+  let message: unknown = error;
+  try {
+    // Abort/OPFS errors may cross Window, Worker or test DOM realms.
+    if (error && typeof error === 'object' && 'name' in error) exceptionName = error.name;
+    if (error instanceof Error) message = error.message;
+  } catch {
+    // Keep normalization available even when the original metadata cannot be read.
+  }
   if (exceptionName === 'AbortError') {
     return mergeError('CANCELLED', '任务已取消，未生成完成文件。', {
       cause: error,
@@ -68,22 +80,19 @@ export function normalizeMergeError(error: unknown): MergeError {
     });
   }
 
-  const message = error instanceof Error ? error.message : String(error);
-  const lower = message.toLowerCase();
-  if (
-    lower.includes('failed to fetch') ||
-    lower.includes('networkerror') ||
-    lower.includes('cors') ||
-    lower.includes('http')
-  ) {
-    return mergeError('NETWORK_FAILED', `无法读取媒体直链：${message}`, {
+  // Keep the source for internal network diagnostics. The journal and public
+  // projection redact it at their boundaries. Do not copy arbitrary native
+  // text, file paths or exception data into the failure message.
+  if (typeof message === 'string' && /failed to fetch|networkerror|cors|http/i.test(message)) {
+    const source = /https?:\/\/[^\s"'<>]+/iu.exec(message)?.[0];
+    return mergeError('NETWORK_FAILED', source ? `无法读取媒体直链：${source}` : '无法读取媒体直链，请检查网络后重试。', {
       cause: error,
       retryable: true,
       canDownloadSeparately: true,
     });
   }
 
-  return mergeError('INTERNAL_ERROR', `媒体处理失败：${message}`, {
+  return mergeError('INTERNAL_ERROR', '媒体处理失败。', {
     cause: error,
     canDownloadSeparately: true,
   });

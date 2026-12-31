@@ -1,4 +1,5 @@
 import type { MediaAsset, TabMediaState } from '../../shared/types';
+import { matchesCurrentBilibiliPart } from '../media-products/media-trust';
 
 export interface CachedNetworkTrackPair {
   video: MediaAsset;
@@ -43,7 +44,8 @@ export function selectCachedNetworkTrackPair(
   excludedUrls: ReadonlySet<string> = new Set(),
 ): CachedNetworkTrackPair | undefined {
   const tracks = state.assets.filter(
-    (asset) => !excludedUrls.has(asset.url) && isExplicitNetworkTrack(asset, state, frameId),
+    (asset) => !excludedUrls.has(asset.url) && isExplicitNetworkTrack(asset, state, frameId) &&
+      matchesCurrentBilibiliPart(asset, state),
   );
   const manifestTracks = tracks.filter((asset) => asset.detectedBy.includes('manifest'));
   const manifestVideos = manifestTracks

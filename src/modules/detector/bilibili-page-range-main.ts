@@ -351,13 +351,57 @@ export async function fetchCapturedBilibiliPageRangeMainWorld(
       return failure('RANGE_RESPONSE_INVALID');
     }
     let bytes: Uint8Array;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let bodyFinished = false;
     try {
-      bytes = new Uint8Array(await response.arrayBuffer());
+      if (controller.signal.aborted) return failure('FETCH_FAILED');
+      if (!response.body) return failure('BODY_SIZE_INVALID');
+      reader = response.body.getReader();
+      // Headers have already proven 0 < contentLength <= requested range <= 1MiB.
+      // Never accumulate the whole body before testing that bound: MAIN-world
+      // fetch/Response adapters need not enforce their declared Content-Length.
+      bytes = new Uint8Array(contentLength);
+      let offset = 0;
+      while (true) {
+        if (controller.signal.aborted) return failure('FETCH_FAILED');
+        const { done, value } = await reader.read();
+        if (controller.signal.aborted) return failure('FETCH_FAILED');
+        if (done) {
+          bodyFinished = true;
+          break;
+        }
+        // A Response can originate in another realm; instanceof would reject
+        // its legitimate byte chunks. Reject non-byte views without copying.
+        if (
+          !ArrayBuffer.isView(value) ||
+          Object.prototype.toString.call(value) !== '[object Uint8Array]' ||
+          value.byteLength > contentLength - offset
+        ) {
+          return failure('BODY_SIZE_INVALID');
+        }
+        bytes.set(value, offset);
+        offset += value.byteLength;
+      }
+      if (offset !== contentLength) return failure('BODY_SIZE_INVALID');
     } catch {
       return failure('FETCH_FAILED');
-    }
-    if (bytes.byteLength !== contentLength || bytes.byteLength > 1 * 1024 * 1024) {
-      return failure('BODY_SIZE_INVALID');
+    } finally {
+      if (reader) {
+        // A page-owned cancellation hook may reject or never settle. Request
+        // cleanup without awaiting it; releasing our lock is independent.
+        if (!bodyFinished) {
+          try {
+            void reader.cancel().catch(() => undefined);
+          } catch {
+            // Do not replace the primary read/validation failure.
+          }
+        }
+        try {
+          reader.releaseLock();
+        } catch {
+          // Keep the original result if a page adapter overrides this method.
+        }
+      }
     }
     const validator = responseValidator(response.headers);
     return {

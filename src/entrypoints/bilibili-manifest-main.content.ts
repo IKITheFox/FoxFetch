@@ -1,73 +1,50 @@
-import {
-  BILIBILI_MANIFEST_HOOK_VERSION,
-  installBilibiliManifestCaptureMainWorld,
-  type BilibiliManifestHookStatusDetail,
-} from '../modules/detector/bilibili-manifest-capture-main';
-import {
-  BILIBILI_MANIFEST_HOOK_CHECK_EVENT,
-  BILIBILI_MANIFEST_HOOK_STATUS_EVENT,
-} from '../modules/playback/manifest-ready';
+import { bootstrapBilibiliManifestMain } from '../modules/detector/bilibili-manifest-bootstrap';
+import { startStaticBilibiliHistorySigner } from '../modules/detector/bilibili-history-attestation';
+import { startStaticBilibiliOccurrenceDispatcher } from '../modules/detector/bilibili-history-occurrences';
+import { createStaticBilibiliHistoryMainReader } from '../modules/detector/bilibili-history-main-comparison';
+import { startStaticBilibiliMainTransport } from '../modules/detector/bilibili-owned-notification-transport';
 
-const MAIN_BOOTSTRAP_STATE_KEY = '__foxfetchBilibiliManifestMainBootstrapV1__';
+declare const __FOXFETCH_AGENT_BUILD_ID__: string | undefined;
 
-interface MainBootstrapState {
-  version: typeof BILIBILI_MANIFEST_HOOK_VERSION;
-  ensureInstalled: EventListener;
-}
-
-/**
- * Observe the player manifest before Bilibili removes it from page globals.
- * The hook clones only playurl responses and stores a bounded, sanitized media
- * summary; it never consumes or changes the response seen by the site.
- */
+/** Static-only owner. Already-open documents use the separate ordinary recovery bundle. */
 export default defineContentScript({
   matches: ['https://bilibili.com/*', 'https://*.bilibili.com/*'],
   runAt: 'document_start',
   world: 'MAIN',
   main() {
-    const scope = window as Window & { [MAIN_BOOTSTRAP_STATE_KEY]?: MainBootstrapState };
-    const previous = scope[MAIN_BOOTSTRAP_STATE_KEY];
-    if (
-      previous?.version === BILIBILI_MANIFEST_HOOK_VERSION &&
-      typeof previous.ensureInstalled === 'function'
-    ) {
-      // Dynamic reinjection is the old-tab recovery path. Rebind the existing
-      // listener without stacking a second bootstrap closure.
-      window.removeEventListener(BILIBILI_MANIFEST_HOOK_CHECK_EVENT, previous.ensureInstalled);
-      window.addEventListener(BILIBILI_MANIFEST_HOOK_CHECK_EVENT, previous.ensureInstalled);
-      previous.ensureInstalled(new Event(BILIBILI_MANIFEST_HOOK_CHECK_EVENT));
-      return;
-    }
-    if (previous?.ensureInstalled) {
-      window.removeEventListener(BILIBILI_MANIFEST_HOOK_CHECK_EVENT, previous.ensureInstalled);
-    }
-
-    const ensureCaptureInstalled: EventListener = (): void => {
-      const result = installBilibiliManifestCaptureMainWorld();
-      const detail: BilibiliManifestHookStatusDetail = Object.freeze({
-        version: result.version,
-        checkRevision: result.checkRevision,
-        captureRevision: result.captureRevision,
-        fetch: result.fetch,
-        xhr: result.xhr,
-        routeBridgeBound: result.routeBridgeBound,
-      });
-      window.dispatchEvent(new CustomEvent(BILIBILI_MANIFEST_HOOK_STATUS_EVENT, { detail }));
-    };
+    let transport: ReturnType<typeof startStaticBilibiliMainTransport> | undefined;
+    let privateNotificationDispatch: ReturnType<typeof startStaticBilibiliOccurrenceDispatcher>;
+    let privateMainInputs: ReturnType<typeof createStaticBilibiliHistoryMainReader>;
     try {
-      Object.defineProperty(scope, MAIN_BOOTSTRAP_STATE_KEY, {
-        configurable: true,
-        enumerable: false,
-        writable: true,
-        value: { version: BILIBILI_MANIFEST_HOOK_VERSION, ensureInstalled: ensureCaptureInstalled },
-      });
+      // Development HMR may evaluate an entry in an already-running page.
+      // That path is not a fresh static document_start installation.
+      if (import.meta.env.PROD) {
+        const buildId =
+          typeof __FOXFETCH_AGENT_BUILD_ID__ === 'string' ? __FOXFETCH_AGENT_BUILD_ID__ : '';
+        const sign = startStaticBilibiliHistorySigner(buildId);
+        transport = sign
+          ? startStaticBilibiliMainTransport(buildId, undefined, sign)
+          : startStaticBilibiliMainTransport(buildId);
+        if (sign) {
+          const dispatcher = startStaticBilibiliOccurrenceDispatcher(buildId);
+          privateNotificationDispatch = dispatcher;
+          const read = dispatcher && createStaticBilibiliHistoryMainReader();
+          if (dispatcher && read)
+            privateMainInputs = (href, url) =>
+              dispatcher.isAvailable() ? read(href, url) : undefined;
+        }
+      }
     } catch {
-      scope[MAIN_BOOTSTRAP_STATE_KEY] = {
-        version: BILIBILI_MANIFEST_HOOK_VERSION,
-        ensureInstalled: ensureCaptureInstalled,
-      };
+      // Missing native primitives or ownership never blocks ordinary capture.
     }
-    window.addEventListener(BILIBILI_MANIFEST_HOOK_CHECK_EVENT, ensureCaptureInstalled);
-    ensureCaptureInstalled(new Event(BILIBILI_MANIFEST_HOOK_CHECK_EVENT));
+    bootstrapBilibiliManifestMain(
+      transport
+        ? Object.freeze({
+            privateObservationSink: transport.observeOwnedBatch,
+            ...(privateNotificationDispatch ? { privateNotificationDispatch } : {}),
+            ...(privateMainInputs ? { privateMainInputs } : {}),
+          })
+        : undefined,
+    );
   },
 });

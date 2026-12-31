@@ -1,21 +1,47 @@
 import type { MediaElementInfo } from '../../shared/types';
 
+type RestartOwner = Pick<
+  MediaElementInfo,
+  'elementId' | 'lifecycleGeneration' | 'frameId' | 'kind' | 'sourceUrl'
+>;
+
+function samePlayer(left: RestartOwner, right: RestartOwner): boolean {
+  return (
+    left.elementId === right.elementId &&
+    left.lifecycleGeneration === right.lifecycleGeneration &&
+    left.frameId === right.frameId &&
+    left.kind === right.kind &&
+    left.sourceUrl === right.sourceUrl
+  );
+}
+
 /**
  * Pick the page's main media for a post-reload rewind. Video is preferred to
  * audio, and the largest visible player wins over recency/playing heuristics.
  */
 export function selectRestartTarget(
   elements: readonly MediaElementInfo[],
+  owner?: RestartOwner,
 ): MediaElementInfo | undefined {
-  const videos = elements.filter((element) => element.kind === 'video');
-  const candidates = videos.length > 0 ? videos : [...elements];
+  if (owner) return elements.find((element) => samePlayer(element, owner));
+  let best: MediaElementInfo | undefined;
+  for (const element of elements) {
+    if (!best || (element.kind === 'video' && best.kind !== 'video')) best = element;
+    else if (
+      element.kind === best.kind &&
+      (element.visibleArea > best.visibleArea ||
+        (element.visibleArea === best.visibleArea &&
+          (element.paused !== best.paused
+            ? !element.paused
+            : element.lastActiveAt > best.lastActiveAt)))
+    )
+      best = element;
+  }
+  return best;
+}
 
-  return candidates.toSorted((left, right) => {
-    const visibleDifference = right.visibleArea - left.visibleArea;
-    if (visibleDifference !== 0) return visibleDifference;
-    if (left.paused !== right.paused) return left.paused ? 1 : -1;
-    return right.lastActiveAt - left.lastActiveAt;
-  })[0];
+function nearZero(value: number, tolerance: number): boolean {
+  return Number.isFinite(value) && value >= 0 && value <= Math.max(0, tolerance);
 }
 
 export function isRestartTargetReset(
@@ -24,12 +50,7 @@ export function isRestartTargetReset(
   toleranceSeconds = 0.25,
 ): boolean {
   const target = elements.find((element) => element.elementId === elementId);
-  return (
-    target != null &&
-    target.paused &&
-    Number.isFinite(target.currentTime) &&
-    target.currentTime <= Math.max(0, toleranceSeconds)
-  );
+  return !!target && target.paused && nearZero(target.currentTime, toleranceSeconds);
 }
 
 /**
@@ -39,16 +60,19 @@ export function isRestartTargetReset(
 export function isMainMediaAtBeginning(
   elements: readonly MediaElementInfo[],
   toleranceSeconds = 0.25,
+  owner?: RestartOwner,
 ): boolean {
-  const target = selectRestartTarget(elements);
-  return (
-    target != null &&
-    Number.isFinite(target.currentTime) &&
-    target.currentTime <= Math.max(0, toleranceSeconds)
-  );
+  const target = selectRestartTarget(elements, owner);
+  return !!target && nearZero(target.currentTime, toleranceSeconds);
 }
 
 export interface RestartAtBeginningPollingOptions {
+  owner?: RestartOwner;
+  /** A reload can start before the first player is admitted. */
+  getOwner?: () => RestartOwner | undefined;
+  /** Display projections may normalize missing or invalid native time to zero. */
+  confirmPosition?: (target: MediaElementInfo) => boolean;
+  watchSeek?: (callback: () => void, delayMs: number) => () => void;
   getElements: () => readonly MediaElementInfo[];
   refresh: () => void;
   seek: (elementId: string) => Promise<boolean>;
@@ -77,7 +101,12 @@ export function pollRestartAtBeginning(options: RestartAtBeginningPollingOptions
   const retryIntervalMs = Math.max(100, options.retryIntervalMs ?? 250);
   const timeoutMs = Math.max(0, options.timeoutMs ?? 12_000);
   const stableWindowMs = Math.max(0, options.stableWindowMs ?? 4_500);
-  let selectedElementId: string | undefined;
+  const owner = options.owner && { ...options.owner };
+  const choose = (elements: readonly MediaElementInfo[]) => {
+    const current = owner ?? options.getOwner?.();
+    return !current && options.getOwner ? undefined : selectRestartTarget(elements, current);
+  };
+  let selected: RestartOwner | undefined;
   let stableSince: number | undefined;
   let finished = false;
 
@@ -87,7 +116,16 @@ export function pollRestartAtBeginning(options: RestartAtBeginningPollingOptions
     options.onTimeout?.();
   };
 
-  const scheduleNext = (attempt: () => Promise<void>): void => {
+  const canContinue = (): boolean => {
+    if (finished || !options.isCurrent()) return false;
+    if (options.now() - startedAt >= timeoutMs) {
+      finishTimeout();
+      return false;
+    }
+    return true;
+  };
+
+  const scheduleNext = (): void => {
     if (finished || !options.isCurrent()) return;
     const now = options.now();
     const remainingMs = timeoutMs - (now - startedAt);
@@ -98,35 +136,61 @@ export function pollRestartAtBeginning(options: RestartAtBeginningPollingOptions
     const stableRemainingMs =
       stableSince == null ? Infinity : Math.max(0, stableWindowMs - (now - stableSince));
     const delayMs = Math.min(retryIntervalMs, remainingMs, stableRemainingMs);
-    options.schedule(() => void attempt(), Math.max(0, delayMs));
+    options.schedule(run, Math.max(0, delayMs));
   };
 
   const attempt = async (): Promise<void> => {
-    if (finished || !options.isCurrent()) return;
+    if (!canContinue()) return;
     options.refresh();
+    // Refresh publishes synchronously and can advance the owning media epoch.
+    if (!canContinue()) return;
 
     let elements = options.getElements();
-    const target = selectRestartTarget(elements);
+    const target = choose(elements);
+    if (!canContinue()) return;
     if (target) {
-      if (selectedElementId !== target.elementId) {
-        selectedElementId = target.elementId;
+      if (!selected || !samePlayer(selected, target)) {
+        selected = { ...target };
         stableSince = undefined;
       }
 
-      if (!isRestartTargetReset(elements, target.elementId)) {
+      const reset = (candidate: MediaElementInfo) =>
+        candidate.paused &&
+        nearZero(candidate.currentTime, 0.25) &&
+        (!options.confirmPosition || options.confirmPosition(candidate));
+      let confirmed = reset(target);
+      if (!confirmed) {
         stableSince = undefined;
+        if (!canContinue()) return;
+        const stopWatch = options.watchSeek?.(
+          finishTimeout,
+          Math.max(0, timeoutMs - (options.now() - startedAt)),
+        );
         try {
           await options.seek(target.elementId);
         } catch {
           // A player may reject seeks until metadata is ready; retry in-window.
+        } finally {
+          stopWatch?.();
         }
-        if (!options.isCurrent()) return;
+        if (!canContinue()) return;
         options.refresh();
+        if (!canContinue()) return;
         elements = options.getElements();
+        if (!canContinue()) return;
         options.onUpdate?.(elements);
+        if (!canContinue()) return;
+        const refreshed = choose(elements);
+        if (!refreshed || !samePlayer(selected, refreshed)) {
+          stableSince = undefined;
+          scheduleNext();
+          return;
+        }
+        confirmed = reset(refreshed);
       }
 
-      if (isRestartTargetReset(elements, target.elementId)) {
+      if (!canContinue()) return;
+      if (confirmed) {
         const now = options.now();
         stableSince ??= now;
         if (now - stableSince >= stableWindowMs) {
@@ -140,12 +204,28 @@ export function pollRestartAtBeginning(options: RestartAtBeginningPollingOptions
         stableSince = undefined;
       }
     } else {
-      selectedElementId = undefined;
+      selected = undefined;
       stableSince = undefined;
     }
 
-    scheduleNext(attempt);
+    scheduleNext();
   };
 
-  void attempt();
+  function run(): void {
+    void attempt().catch(() => {
+      // A failed observation breaks continuity. Retry only for the original
+      // owner and deadline, never counting the gap as stable playback.
+      stableSince = undefined;
+      if (finished || !options.isCurrent()) return;
+      try {
+        scheduleNext();
+      } catch {
+        // When the scheduler itself is unavailable, release the paused
+        // capture without claiming a confirmed rewind.
+        finishTimeout();
+      }
+    });
+  }
+
+  run();
 }

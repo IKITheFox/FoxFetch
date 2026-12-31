@@ -1,7 +1,7 @@
 import type { SabrFormat } from 'googlevideo/shared-types';
 import type { YouTubeCandidate } from '../inspection';
 import type { YouTubeSelectionPlan } from '../selection';
-import { validateSabrSelection } from './sabr';
+import { validateSabrSelection } from './sabr-selection-validation';
 
 /** Private acquisition metadata, including exact fps not represented by SabrFormat. */
 export type SelectedSabrFormat = SabrFormat & { fps?: number };

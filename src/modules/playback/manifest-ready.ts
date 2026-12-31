@@ -28,14 +28,33 @@ export interface FoxFetchBilibiliRouteIdentity {
   cid?: string;
 }
 
+// DOM details may come from a different realm. Read each data descriptor
+// once, without invoking page accessors or inheriting missing fields.
+function eventFields(detail: unknown, required: readonly string[], optional?: string) {
+  if (!detail || typeof detail !== 'object') return;
+  const keys = Reflect.ownKeys(detail);
+  if (keys.length !== required.length &&
+      !(optional && keys.length === required.length + 1 && keys.includes(optional))) return;
+  const fields: Record<string, unknown> = Object.create(null);
+  for (const key of keys) {
+    if (typeof key !== 'string' || (key !== optional && !required.includes(key))) return;
+    const field = Object.getOwnPropertyDescriptor(detail, key);
+    if (!field?.enumerable || !Object.hasOwn(field, 'value')) return;
+    fields[key] = field.value;
+  }
+  return fields;
+}
+
 function currentBilibiliRoute(pageUrl: string): FoxFetchBilibiliRouteIdentity | undefined {
   try {
     const url = new URL(pageUrl);
     if (url.hostname !== 'bilibili.com' && !url.hostname.endsWith('.bilibili.com'))
       return undefined;
-    const bvid = /\/video\/(BV[0-9A-Za-z]{6,32})/u.exec(url.pathname)?.[1]?.toUpperCase();
+    const bvid = /\/video\/(BV[0-9A-Za-z]{6,32})(?:\/|$)/u.exec(url.pathname)?.[1]?.toUpperCase();
     if (!bvid) return undefined;
-    const cid = (url.searchParams.get('cid') ?? '').replace(/^0+(?=\d)/u, '');
+    const ids = url.searchParams.getAll('cid');
+    if (ids.length > 1 || (ids.length && !/^\d{1,20}$/u.test(ids[0]!))) return;
+    const cid = ids[0]?.replace(/^0+(?=\d)/u, '');
     return { bvid, ...(cid ? { cid } : {}) };
   } catch {
     return undefined;
@@ -52,17 +71,8 @@ export function manifestReadyIdentityForCurrentRoute(
   detail: unknown,
 ): FoxFetchManifestReadyIdentity | undefined {
   try {
-    if (!detail || typeof detail !== 'object') return undefined;
-    const keys = Object.keys(detail);
-    if (
-      keys.length !== 3 ||
-      !keys.includes('bvid') ||
-      !keys.includes('cid') ||
-      !keys.includes('revision')
-    ) {
-      return undefined;
-    }
-    const candidate = detail as Partial<FoxFetchManifestReadyIdentity>;
+    const candidate = eventFields(detail, ['bvid', 'cid', 'revision']);
+    if (!candidate) return undefined;
     if (
       typeof candidate.bvid !== 'string' ||
       !/^BV[0-9A-Za-z]{6,32}$/u.test(candidate.bvid) ||
@@ -92,20 +102,15 @@ export function bilibiliManifestHookStatus(
   detail: unknown,
 ): BilibiliManifestHookStatusDetail | undefined {
   try {
-    if (!detail || typeof detail !== 'object') return undefined;
-    const keys = Object.keys(detail);
-    const expectedKeys = [
+    const candidate = eventFields(detail, [
       'version',
       'checkRevision',
       'captureRevision',
       'fetch',
       'xhr',
       'routeBridgeBound',
-    ];
-    if (keys.length !== expectedKeys.length || expectedKeys.some((key) => !keys.includes(key))) {
-      return undefined;
-    }
-    const candidate = detail as Partial<BilibiliManifestHookStatusDetail>;
+    ]);
+    if (!candidate) return undefined;
     if (
       candidate.version !== BILIBILI_MANIFEST_HOOK_VERSION ||
       typeof candidate.checkRevision !== 'number' ||
@@ -139,28 +144,20 @@ export function bilibiliRouteChangedIdentityForCurrentRoute(
   detail: unknown,
 ): FoxFetchBilibiliRouteIdentity | undefined {
   try {
-    if (!detail || typeof detail !== 'object') return undefined;
-    const keys = Object.keys(detail);
-    if (
-      (keys.length !== 1 && keys.length !== 2) ||
-      !keys.includes('bvid') ||
-      keys.some((key) => key !== 'bvid' && key !== 'cid')
-    ) {
-      return undefined;
-    }
-    const candidate = detail as Partial<FoxFetchBilibiliRouteIdentity>;
+    const candidate = eventFields(detail, ['bvid'], 'cid');
+    if (!candidate) return undefined;
     if (typeof candidate.bvid !== 'string' || !/^BV[0-9A-Za-z]{6,32}$/iu.test(candidate.bvid)) {
       return undefined;
     }
     if (
-      candidate.cid != null &&
+      Object.hasOwn(candidate, 'cid') &&
       (typeof candidate.cid !== 'string' || !/^\d{1,20}$/u.test(candidate.cid))
     ) {
       return undefined;
     }
     const current = currentBilibiliRoute(pageUrl);
     const bvid = candidate.bvid.toUpperCase();
-    const cid = candidate.cid?.replace(/^0+(?=\d)/u, '');
+    const cid = typeof candidate.cid === 'string' ? candidate.cid.replace(/^0+(?=\d)/u, '') : undefined;
     if (!current || current.bvid !== bvid || cid === '0') return undefined;
     if (current.cid && current.cid !== cid) return undefined;
     return { bvid, ...(cid ? { cid } : {}) };

@@ -1,4 +1,5 @@
 import { sameActiveMediaIdentity } from '../playback/playback-manager';
+import { matchesCurrentBilibiliPart } from '../media-products/media-trust';
 import type {
   MediaAsset,
   PermissionGatedMediaAction,
@@ -59,7 +60,8 @@ function exactAssets(
   if (
     selected.some(
       (asset) =>
-        !asset || asset.pageUrl !== state.pageUrl || (requireDownloadable && !asset.downloadable),
+        !asset || asset.pageUrl !== state.pageUrl || (requireDownloadable && !asset.downloadable) ||
+        !matchesCurrentBilibiliPart(asset, state),
     )
   ) {
     throw new Error('所选媒体已变化，请刷新列表后重试');
@@ -109,19 +111,18 @@ export async function assertDirectMediaAssetPermissions(
   assets: readonly MediaAsset[],
   permissionsApi: PermissionContainsApi = chrome.permissions,
 ): Promise<void> {
-  const networkAssets = assets.filter((asset) => /^https?:\/\//iu.test(asset.url));
-  if (networkAssets.length === 0) return;
-  const required = narrowMediaPermissions(networkAssets);
+  const required = narrowMediaPermissions(assets);
+  if (!required.origins.length) return;
   const granted = await permissionsApi.contains(required).catch(() => false);
   if (!granted) {
     throw new Error('需要先授予所选媒体来源权限，请重新点击下载');
   }
 }
 
-export function narrowMediaPermissions(
-  assets: readonly MediaAsset[],
-): chrome.permissions.Permissions {
-  return { origins: permissionOriginsForUrls(assets.map((asset) => asset.url)) };
+export function narrowMediaPermissions(assets: readonly MediaAsset[]): { origins: string[] } {
+  const networkUrls: string[] = [];
+  for (const { url } of assets) if (/^https?:\/\//iu.test(url)) networkUrls.push(url);
+  return { origins: permissionOriginsForUrls(networkUrls) };
 }
 
 export function requiredPermissionBundle(

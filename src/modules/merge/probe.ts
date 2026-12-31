@@ -19,7 +19,9 @@ import {
   signalsFromInternalCodecId,
 } from './drm';
 import { mergeError, MergeError, normalizeMergeError } from './errors';
+import { validMediaDuration } from './packet-timeline';
 import { checkMergeAborted, withMergeDeadline } from './runtime-control';
+import { readMergeMetadata } from './metadata-read';
 import { createStrictRangeFetch } from './range-source';
 import {
   assessDolbyVisionPassthroughSource,
@@ -31,8 +33,8 @@ import {
   createDolbyVisionHevcCompatibilityView,
   createHevcSampleDescriptionView,
 } from './dolby-vision-passthrough';
-import { inspectIsoBmffTimeline } from './iso-bmff-timeline';
-import { prepareTimelineReadView } from './timeline-read-view';
+import { inspectIsoBmffTimeline, type IsoBmffTimeline } from './iso-bmff-timeline';
+import { prepareTimelineReadView, type SourceTimelineInspection } from './timeline-read-view';
 import { videoConfigurationDiagnostic } from './configuration-diagnostic';
 import type {
   DrmSignal,
@@ -65,6 +67,8 @@ export interface PreparedMergePair {
   video: PreparedVideoTrack;
   audio: PreparedAudioTrack;
   plan: MergePlan;
+  fragmentedSource?: { video: boolean; audio: boolean };
+  finiteEditSources?: Partial<Record<'video' | 'audio', IsoBmffTimeline>>;
   dispose(): void;
 }
 
@@ -305,6 +309,9 @@ async function openSourceTrack(
         ]),
       );
 
+    if (!validMediaDuration(durationSeconds) || !Number.isFinite(firstTimestampSeconds)) {
+      throw mergeError('TIMELINE_MISMATCH', '媒体轨时长或起点无效。');
+    }
     const probe: MediaTrackProbe = {
       url: sourceLabel,
       kind: expectedKind,
@@ -368,7 +375,7 @@ async function openTrack(
       sources: [],
     };
     const url = validateSourceUrl(candidateRequest);
-    let lastAdvance = Date.now();
+    let lastAdvance = performance.now();
     let readBytes = 0;
     const inspector = createGuardedFetchInspector({
       ...options,
@@ -386,7 +393,7 @@ async function openTrack(
         },
       ),
       onReadBytes: (bytes) => {
-        lastAdvance = Date.now();
+        lastAdvance = performance.now();
         readBytes += bytes;
         options.onProgress?.({
           phase: 'probing',
@@ -500,20 +507,24 @@ async function openCapturedBlobTrack(
   blob: Blob,
   expectedKind: 'video',
   options: CapturedBlobProbeOptions,
+  inspection?: SourceTimelineInspection,
 ): Promise<PreparedVideoTrack>;
 async function openCapturedBlobTrack(
   blob: Blob,
   expectedKind: 'audio',
   options: CapturedBlobProbeOptions,
+  inspection?: SourceTimelineInspection,
 ): Promise<PreparedAudioTrack>;
 async function openCapturedBlobTrack(
   blob: Blob,
   expectedKind: 'video' | 'audio',
   options: CapturedBlobProbeOptions,
+  inspection?: SourceTimelineInspection,
 ): Promise<PreparedVideoTrack | PreparedAudioTrack> {
+  options = { ...options };
   throwIfAborted(options.signal);
   validateCapturedBlob(blob, expectedKind);
-  const timelineBlob = await prepareTimelineReadView(blob, expectedKind, options);
+  const timelineBlob = await prepareTimelineReadView(blob, expectedKind, options, inspection);
   const source = new BlobSource(timelineBlob, { maxCacheSize: BLOB_SOURCE_CACHE_BYTES });
   const sourceLabel = `blob:foxfetch-captured-${expectedKind}`;
   const sourceOptions: OpenSourceTrackOptions = {
@@ -528,12 +539,25 @@ async function openCapturedBlobTrack(
   }
 
   const prepared = await openSourceTrack(source, sourceLabel, 'video', sourceOptions);
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    prepared.input.dispose();
+  };
   try {
     throwIfAborted(options.signal);
-    const firstPacket = await new EncodedPacketSink(prepared.track).getFirstPacket({
-      verifyKeyPackets: true,
-      skipLiveWait: true,
-    });
+    const firstPacket = await withMergeDeadline(
+      new EncodedPacketSink(prepared.track).getFirstPacket({
+        verifyKeyPackets: true,
+        skipLiveWait: true,
+      }),
+      {
+        ...(options.signal ? { signal: options.signal } : {}),
+        stage: 'media-metadata',
+        onStop: dispose,
+      },
+    );
     throwIfAborted(options.signal);
     if (!firstPacket) {
       throw mergeError('VIDEO_TRACK_MISSING', '视频缓存中没有可读取的媒体 packet。', {
@@ -549,7 +573,7 @@ async function openCapturedBlobTrack(
     }
     return prepared;
   } catch (error) {
-    prepared.input.dispose();
+    dispose();
     throw error;
   }
 }
@@ -627,6 +651,9 @@ function assertTimelineCompatible(
     );
   }
 
+  if (!validMediaDuration(video.durationSeconds) || !validMediaDuration(audio.durationSeconds)) {
+    throw mergeError('TIMELINE_MISMATCH', '音视频轨时长无效。');
+  }
   if (video.durationSeconds !== null && audio.durationSeconds !== null) {
     const durationDifference = Math.abs(video.durationSeconds - audio.durationSeconds);
     const allowedDifference = Math.max(
@@ -878,6 +905,8 @@ export async function prepareMergePair(
   request: SeparateTrackMergeRequest,
   options: MergeProbeOptions = {},
 ): Promise<PreparedMergePair> {
+  options = { ...options };
+  request = structuredClone(request);
   if (request.drmSignals && request.drmSignals.length > 0) throwDrm(request.drmSignals);
   assertDynamicRangeRemuxPolicy(request);
   matchingStreamIdentity(request);
@@ -894,8 +923,12 @@ export async function prepareCapturedBlobPair(
   audioBlob: Blob,
   options: CapturedBlobProbeOptions = {},
 ): Promise<PreparedMergePair> {
+  options = { ...options };
+  if (options.videoDynamicRange) options.videoDynamicRange = { ...options.videoDynamicRange };
+  if (options.drmSignals) options.drmSignals = [...options.drmSignals];
+  checkMergeAborted(options.signal);
   if (options.drmSignals && options.drmSignals.length > 0) throwDrm(options.drmSignals);
-  await Promise.all([
+  const [videoTimeline, audioTimeline] = await Promise.all([
     inspectIsoBmffTimeline(videoBlob, options.signal, 'video'),
     inspectIsoBmffTimeline(audioBlob, options.signal, 'audio'),
   ]);
@@ -907,14 +940,30 @@ export async function prepareCapturedBlobPair(
       },
     });
   }
-  const initialization = await withMergeDeadline(extractIsoBmffDynamicRangeEvidence(videoBlob), {
-    ...(options.signal ? { signal: options.signal } : {}),
-    stage: 'decoder-config',
-  });
-  const configuration = { source: videoConfigurationDiagnostic(initialization) };
-  const conservativeInitialization = sniffBilibiliIsoBmffDynamicRange(
-    await videoBlob.slice(0, Math.min(videoBlob.size, 2 * 1024 * 1024)).arrayBuffer(),
+  checkMergeAborted(options.signal);
+  // Preserve this phase's existing total deadline, but also stop its owned
+  // continuation if the deadline fires while an individual read is progressing.
+  const initializationController = new AbortController();
+  const initialization = await withMergeDeadline(
+    extractIsoBmffDynamicRangeEvidence(videoBlob, initializationController.signal),
+    {
+      ...(options.signal ? { signal: options.signal } : {}),
+      stage: 'decoder-config',
+      onStop: (reason) => initializationController.abort(reason),
+    },
   );
+  const configuration = { source: videoConfigurationDiagnostic(initialization) };
+  const conservativeInitialization = initialization.sampleEntry ||
+    initialization.classification === 'Dolby Vision'
+    ? undefined
+    : sniffBilibiliIsoBmffDynamicRange(
+        await readMergeMetadata(
+          videoBlob,
+          0,
+          Math.min(videoBlob.size, 2 * 1024 * 1024),
+          options.signal,
+        ),
+      );
   const requestedDolbyVision = options.videoDynamicRange?.range === 'Dolby Vision';
   const detectedDolbyVision =
     initialization.classification === 'Dolby Vision' ||
@@ -1064,8 +1113,9 @@ export async function prepareCapturedBlobPair(
   let engineVideoBlob = videoBlob;
   if (detectedDolbyVision) {
     try {
-      engineVideoBlob = await createDolbyVisionHevcCompatibilityView(videoBlob);
+      engineVideoBlob = await createDolbyVisionHevcCompatibilityView(videoBlob, options.signal);
     } catch (error) {
+      checkMergeAborted(options.signal);
       throw mergeError(
         'DYNAMIC_RANGE_UNVERIFIED',
         'Dolby Vision 视频轨结构不唯一或无法创建安全的 HEVC 兼容读取视图。',
@@ -1087,8 +1137,9 @@ export async function prepareCapturedBlobPair(
   }
   if (!detectedDolbyVision && (requestedHdr || detectedHdr)) {
     try {
-      engineVideoBlob = await createHevcSampleDescriptionView(videoBlob);
+      engineVideoBlob = await createHevcSampleDescriptionView(videoBlob, options.signal);
     } catch (error) {
+      checkMergeAborted(options.signal);
       throw mergeError(
         'DYNAMIC_RANGE_UNVERIFIED',
         'HDR 视频轨无法取得唯一、可验证的 HEVC 样本描述。',
@@ -1102,12 +1153,38 @@ export async function prepareCapturedBlobPair(
       );
     }
   }
-  return prepareConcurrentPair(
+  const prepared = await prepareConcurrentPair(
     options,
-    (signal) => openCapturedBlobTrack(engineVideoBlob, 'video', { ...options, signal }),
-    (signal) => openCapturedBlobTrack(audioBlob, 'audio', { ...options, signal }),
+    (signal) =>
+      openCapturedBlobTrack(
+        engineVideoBlob,
+        'video',
+        { ...options, signal },
+        { blob: videoBlob, sourceKind: 'video', timeline: videoTimeline },
+      ),
+    (signal) =>
+      openCapturedBlobTrack(
+        audioBlob,
+        'audio',
+        { ...options, signal },
+        { blob: audioBlob, sourceKind: 'audio', timeline: audioTimeline },
+      ),
     { ...options, ...sourceRequest },
   );
+  if (videoTimeline?.fragmented || audioTimeline?.fragmented) {
+    prepared.fragmentedSource = {
+      video: videoTimeline?.fragmented === true,
+      audio: audioTimeline?.fragmented === true,
+    };
+  }
+  const finiteEditSources: NonNullable<PreparedMergePair['finiteEditSources']> = {};
+  if (videoTimeline?.tracks.some((track) => track.edit && !track.edit.openEnded))
+    finiteEditSources.video = videoTimeline;
+  if (audioTimeline?.tracks.some((track) => track.edit && !track.edit.openEnded))
+    finiteEditSources.audio = audioTimeline;
+  if (finiteEditSources.video || finiteEditSources.audio)
+    prepared.finiteEditSources = finiteEditSources;
+  return prepared;
 }
 
 export async function preflightSeparateTracks(

@@ -1,12 +1,27 @@
 import type {
   MergeConfigurationDiagnostic,
+  MergeDiagnosticStage,
   MergeNetworkDiagnostic,
   MergePacketTimelineDiagnostic,
   MergeSourceTimelineDiagnostic,
 } from '../modules/merge/types';
 import type { YouTubeSelection } from '../modules/youtube/selection';
+import type { SettingsOrderReceipt } from '../modules/storage/settings-order-receipt';
+import type { SettingsSaveToken } from '../modules/storage/settings-order';
+import type { AgentStateCommitPublication, AgentStateCommitReply } from './agent-state-commit';
+import type { MergeJobRevision } from './merge-job-revision';
 
 export type ThemeMode = 'auto' | 'light' | 'dark';
+
+export type AgentSettingsApplyReply =
+  | { version: 2; status: 'reopen-required' | 'resync' }
+  | {
+      version: 2;
+      authorityId: string;
+      requestId: string;
+      revision: number;
+      status: 'applied' | 'ignored';
+    };
 
 export type MediaKind = 'image' | 'video' | 'audio' | 'playlist';
 
@@ -129,6 +144,8 @@ export interface MediaAsset {
 
 export interface MediaElementInfo {
   elementId: string;
+  /** Per-Agent document identity; absent in snapshots from an older content script. */
+  documentKey?: string;
   /** Increments when the same DOM media element begins a new source lifecycle. */
   lifecycleGeneration: number;
   frameId: number;
@@ -187,6 +204,8 @@ export interface TabMediaState {
   pageUrl: string;
   pageTitle: string;
   scannedAt: number;
+  /** Identifies a provisional scan record until the worker settles it. */
+  scanPendingId?: string;
   status: 'idle' | 'scanning' | 'ready' | 'error';
   assets: MediaAsset[];
   mediaElements: MediaElementInfo[];
@@ -203,6 +222,7 @@ export interface TabMediaState {
 export type SourceCaptureStatus =
   | 'permission_required'
   | 'reload_required'
+  | 'recovery_required'
   | 'waiting_for_playback'
   | 'capturing'
   | 'analyzing'
@@ -261,7 +281,8 @@ export interface DownloadRecord {
   kind: MediaKind;
   state: 'queued' | 'downloading' | 'complete' | 'interrupted';
   chromeDownloadId?: number;
-  requestRuleId?: number;
+  /** V2 owner-bound lease; a number is an unverified legacy reference. */
+  requestRuleId?: import('./request-rule-lease').RequestRuleReference;
   error?: string;
   createdAt: number;
   updatedAt: number;
@@ -356,6 +377,12 @@ export interface MediaDockResourceSnapshot {
   /** URL-free route identity, for example `bilibili:BV...:p=1:cid=...`. */
   pageIdentity?: string;
   revision?: string;
+  /** Worker-local ready GET publication. Not a resource download grant. */
+  historyPublicationId?: string;
+  /** Passive invalidation emitted while this exact same-document History read is in flight. */
+  pendingHistoryReadNonce?: string;
+  /** Provisional scanning notice only. Never authorizes adoption of a GET response. */
+  pendingHistoryScanNonce?: string;
   message?: string;
   error?: string;
 }
@@ -372,6 +399,8 @@ export interface MergeJobSourceLocation {
 }
 
 export interface MergeJobSeed {
+  /** Versioned Bilibili source evidence; exact signed URLs stay in session storage. */
+  bilibiliIdentity?: import('../modules/jobs/bilibili-source-binding').BilibiliJobIdentity;
   /** Logical track ids only; safe to retain after signed source URLs are removed. */
   repeatSelection?: { videoTrackId: string; audioTrackId: string };
   id: string;
@@ -450,7 +479,7 @@ export interface MergeDockSnapshotIdentity {
   /** Random presentation identity, never a private job/asset id or source URL. */
   taskKey: string;
   mediaEpoch: number;
-  revision: number;
+  revision: MergeJobRevision;
 }
 
 /**
@@ -477,6 +506,8 @@ export interface MergeDockView {
   progress: number | null;
   savePath: string;
   pathMode: MergeDockPathMode;
+  /** The fixed save policy can request a dialog. Chrome does not expose its visibility. */
+  browserSaveMayPrompt?: boolean;
   saveLocationConfirmationRequired?: boolean;
   savePreferenceMode?: MergeDockPathMode;
   rememberedDirectory?: { name: string; available: boolean };
@@ -485,16 +516,20 @@ export interface MergeDockView {
   busy: boolean;
   /** Cancellation does not require media permission and resolves only after work has stopped. */
   cancelEnabled?: boolean;
+  /** Explicitly retryable failure; normal in-flight cancellation remains disabled. */
+  cancelRetryable?: boolean;
   returnRequiresConfirmation?: boolean;
   /** Public diagnostic values: never raw worker messages, URLs, or private job ids. */
   diagnostics?: {
     stage: string;
+    stageCode?: MergeDiagnosticStage;
     readBytes: number;
     totalBytes: number | null;
     startedAt: number;
     lastProgressAt: number;
     errorCode?: string;
     reasonCode?: string;
+    savedSeparateTrack?: 'video' | 'audio';
     reason?: string;
     taskReference?: string;
     timeline?: MergePacketTimelineDiagnostic;
@@ -628,6 +663,17 @@ export type PlaybackCommand =
   | { action: 'showController' }
   | { action: 'toggleController' };
 
+export interface PendingHistoryManifestScan {
+  readonly sequence: number;
+  readonly edgeSequence: number;
+  readonly timeOrigin: number;
+  readonly mediaEpoch: number;
+}
+
+export interface ObservedHistoryManifestScan extends PendingHistoryManifestScan {
+  readonly nonce: string;
+}
+
 export type UiRequest =
   | { type: 'GET_INLINE_IMAGE_PREVIEW'; tabId: number; assetId: string; token: string }
   | {
@@ -708,7 +754,8 @@ export type UiRequest =
   | { type: 'STAGE_PERMISSION_MEDIA_INTENT'; intent: PermissionGatedMediaIntent }
   | { type: 'COMMIT_PERMISSION_MEDIA_INTENT'; intentId: string }
   | { type: 'CANCEL_PERMISSION_MEDIA_INTENT'; intentId: string }
-  | { type: 'GET_MEDIA_DOCK_RESOURCES'; force?: boolean }
+  | { type: 'GET_MEDIA_DOCK_RESOURCES'; force?: boolean; manifestRefresh?: true; historyManifestNonce?: string; readPageUrl?: string }
+  | { type: 'AGENT_HISTORY_DISCOVERY'; nonce: string; mediaEpoch: number }
   | {
       type: 'DOWNLOAD_MEDIA_DOCK_PRODUCT';
       token: string;
@@ -748,10 +795,33 @@ export type UiRequest =
       tabId?: number;
       frameId?: number;
       elementId?: string;
+      expectedView?: {
+        pageUrl: string;
+        mediaEpoch: number;
+        frameId: number;
+        elementId: string;
+        lifecycleGeneration: number;
+        documentKey: string;
+      };
       command: PlaybackCommand;
     }
   | { type: 'GET_SETTINGS' }
   | { type: 'SAVE_SETTINGS'; patch: Partial<AppSettings>; base?: AppSettings }
+  | { type: 'GET_SETTINGS_V2' }
+  | {
+      type: 'STAGE_SETTINGS_SAVE_V2';
+      authorityId: string;
+      patch: Partial<AppSettings>;
+      base?: AppSettings;
+    }
+  | {
+      type: 'IMPORT_SETTINGS_CANDIDATE_V2';
+      authorityId: string;
+      fingerprint: string;
+      saveAs: boolean;
+    }
+  | { type: 'WAIT_SETTINGS_SAVE_V2'; token: SettingsSaveToken }
+  | { type: 'READ_SETTINGS_SAVE_V2'; token: SettingsSaveToken }
   | { type: 'OPEN_SIDE_PANEL'; tabId?: number }
   | {
       type: 'START_MSE_CACHE_CAPTURE';
@@ -760,7 +830,12 @@ export type UiRequest =
       expectedPageUrl?: string;
       expectedMedia?: ActiveMediaFingerprint;
     }
-  | { type: 'RESET_MSE_CACHE_AND_RELOAD'; tabId?: number; frameId?: number }
+  | {
+      type: 'RESET_MSE_CACHE_AND_RELOAD';
+      tabId?: number;
+      frameId?: number;
+      expectedPageUrl?: string;
+    }
   | { type: 'OPEN_OPTIONS'; tabId?: number }
   | { type: 'ISSUE_SETTINGS_FRAME' }
   | { type: 'VERIFY_SETTINGS_FRAME' }
@@ -781,6 +856,15 @@ export interface MediaArtworkIdentityBinding {
 export type AgentRequest =
   | { type: 'AGENT_READ_INLINE_IMAGE'; token: string; pageUrl: string; preview: boolean }
   | { type: 'AGENT_SCAN' }
+  | {
+      type: 'AGENT_RECOVER_SCAN_STATE';
+      recoveryId: string;
+      pageUrl: string;
+      mediaEpoch: number;
+      scanCommit?: Extract<AgentStateCommitReply, { status: 'committed' }>;
+    }
+  | { type: 'AGENT_RETRY_PAIRED_STATE'; publicationId: string; pageUrl: string; mediaEpoch: number }
+  | { type: 'AGENT_CACHE_RESTART_NOTICE'; pageUrl: string; message: string }
   | { type: 'AGENT_NAVIGATION'; pageUrl: string }
   | {
       type: 'AGENT_OPEN_VIDEO_VIEW';
@@ -788,7 +872,14 @@ export type AgentRequest =
       mediaEpoch: number;
       target: 'resources' | 'playback';
     }
-  | { type: 'AGENT_PLAYBACK_COMMAND'; elementId?: string; command: PlaybackCommand }
+  | {
+      type: 'AGENT_PLAYBACK_COMMAND';
+      elementId?: string;
+      /** Media commands must bind the selected element's current lifecycle.
+       * Optional on the wire only for legacy rejection and controller-only commands. */
+      expectedTarget?: { elementId: string; lifecycleGeneration: number; documentKey: string };
+      command: PlaybackCommand;
+    }
   | {
       type: 'AGENT_START_MSE_CACHE_CAPTURE';
       sessionId: string;
@@ -801,16 +892,35 @@ export type AgentRequest =
     }
   | { type: 'AGENT_SET_MEDIA_DOCK'; mode: MediaDockMode }
   | { type: 'AGENT_OPEN_SETTINGS'; token: string; section?: 'permissions' }
-  | { type: 'AGENT_SET_MEDIA_PRODUCTS'; snapshot: MediaDockResourceSnapshot }
+  | {
+      type: 'AGENT_SET_MEDIA_PRODUCTS';
+      snapshot: MediaDockResourceSnapshot;
+      /** Passive, complete catalog only. Never authorizes use of a pushed product. */
+      deferIfHidden?: true;
+      /** Worker retains immediate discovery if an unopened hidden view declines the cards. */
+      discoverForHidden?: true;
+      /** A scanning notification may only continue an already deferred read. */
+      continueHiddenRead?: true;
+      /** Empty same-address transition only. Never creates or confirms a read. */
+      keepQueuedInitialRead?: true;
+    }
   | { type: 'AGENT_BIND_ARTWORK_IDENTITY'; binding: MediaArtworkIdentityBinding }
   | { type: 'AGENT_OPEN_MERGE_DOCK'; view: MergeDockView }
+  | { type: 'AGENT_PROBE_MERGE_DOCK' }
   | { type: 'AGENT_UPDATE_MERGE_DOCK'; view: MergeDockView }
   | { type: 'AGENT_UPDATE_DOWNLOAD_ACTIVITY'; activity: DownloadActivityView }
-  | { type: 'AGENT_APPLY_SETTINGS'; settings: AppSettings };
+  | { type: 'AGENT_APPLY_SETTINGS'; settings: AppSettings }
+  | { type: 'AGENT_APPLY_SETTINGS_V2'; receipt: SettingsOrderReceipt };
 
 export type AgentEvent =
   | {
       type: 'AGENT_STATE';
+      /** Optional ephemeral acknowledgement request; legacy traffic stays unchanged. */
+      commitPublication?: import('./agent-state-commit').AgentStateCommitPublication;
+      /** One-shot request from an actual page State timer. */
+      retryAfterPairing?: true;
+      /** The current paired manifest can use proof of the timer's durable write. */
+      deferManifestRetry?: true;
       pageUrl: string;
       pageTitle: string;
       assets: MediaAsset[];
@@ -827,7 +937,12 @@ export type AgentEvent =
       mediaEpoch: number;
       activeMedia?: ActiveMediaFingerprint;
     }
-  | { type: 'AGENT_READY'; pageUrl: string };
+  | {
+      type: 'AGENT_READY';
+      pageUrl: string;
+      passiveProof?: { nonce: string; recoveryId: string; publication: AgentStateCommitPublication };
+      completionProof?: { nonce: string; recoveryId: string; publication: AgentStateCommitPublication };
+    };
 
 export interface ApiSuccess<T> {
   ok: true;
@@ -842,6 +957,40 @@ export interface ApiFailure {
 
 export type ApiResponse<T> = ApiSuccess<T> | ApiFailure;
 
+/** An existing top-frame Agent owner observed by the Worker before scanning. */
+export interface ScanStateHandoff {
+  documentKey: string;
+  pageUrl: string;
+  mediaEpoch: number;
+  /** An automatic tab completion may validate a paired local scan only. */
+  completionDetectorOnly?: true;
+  /** Independent one-scan challenge. The detector flag alone never grants a receipt. */
+  completionReadyNonce?: string;
+  /** Opaque challenge from the owning automatic manifest Dock read. */
+  manifestDetectorNonce?: string;
+  /** The same exact top document is already registered and has no pending pairing. */
+  manifestReadyRegistered?: true;
+  /** A passive convergence check may compare fresh local Detector inputs only. */
+  passiveSettlement?: true;
+  /** One scan only. Echo through native READY when a recovery offer is still pending. */
+  passiveReadyNonce?: string;
+  /** Already registered by this READY. Does not authorize a state receipt. */
+  registeredPassiveNonce?: string;
+  readmitted?: {
+    navigationEpoch: number;
+    edgeSequence: number;
+    elementId: string;
+    lifecycleGeneration: number;
+  };
+}
+
+export interface AgentFrameTreeObservation {
+  path: number[];
+  childCount: number;
+  /** Native DOM frame owners bound to every direct WindowProxy slot. */
+  ownerCoverage?: boolean;
+}
+
 export interface AgentSnapshot {
   pageUrl: string;
   pageTitle: string;
@@ -852,9 +1001,16 @@ export interface AgentSnapshot {
   artwork?: BoundMediaArtwork;
   /** Ephemeral per-Agent owner, never a durable identifier or permission grant. */
   artworkDocumentKey?: string;
+  /** Opt-in native scan result only. No raw Resource Timing entries. */
+  observedFrameTiming?: { timeOrigin: number; timing: string; scanId?: string;
+    frameTree?: AgentFrameTreeObservation; playbackObserved?: true };
+  /** Private reactivation result for the Worker that commits this exact scan. */
+  scanStateRecoveryId?: string;
+  scanStateRecoveryPublication?: AgentStateCommitPublication;
 }
 
 export type ExtensionEvent =
   | { type: 'TAB_STATE_UPDATED'; state: TabMediaState }
   | { type: 'DOWNLOADS_UPDATED'; downloads: DownloadRecord[] }
-  | { type: 'SETTINGS_UPDATED'; settings: AppSettings };
+  | { type: 'SETTINGS_UPDATED'; settings: AppSettings }
+  | { type: 'SETTINGS_UPDATED_V2'; receipt: SettingsOrderReceipt };

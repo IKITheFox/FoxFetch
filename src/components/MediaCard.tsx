@@ -1,5 +1,6 @@
 import { t as uiText } from '../shared/i18n';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
+import { useInlineImagePreview } from '../hooks/useInlineImagePreview';
 
 import type { MediaAsset } from '../shared/types';
 import { mediaArtworkDisplayUrl } from '../modules/media-products/media-artwork';
@@ -57,8 +58,10 @@ export interface MediaCardProps {
   selected?: boolean;
   onSelect?: (selected: boolean) => void;
   onDownload?: () => void;
+  downloading?: boolean;
   onResolve?: () => void;
   resolving?: boolean;
+  resolveDisabled?: boolean;
 }
 
 export function MediaCard({
@@ -68,28 +71,17 @@ export function MediaCard({
   selected = false,
   onSelect,
   onDownload,
+  downloading = false,
   onResolve,
   resolving = false,
+  resolveDisabled = false,
 }: MediaCardProps) {
   const [failedPreview, setFailedPreview] = useState<string>();
-  const [inlinePreview, setInlinePreview] = useState<{ token: string; url: string }>();
+  const { cardRef, inlinePreviewUrl } = useInlineImagePreview(asset);
   const inlineToken = asset.inlineImage?.token;
-  const inlineTabId = asset.inlineImage?.tabId;
-  useEffect(() => {
-    let cancelled = false;
-    if (inlineToken && inlineTabId != null) {
-      void chrome.runtime.sendMessage({ type: 'GET_INLINE_IMAGE_PREVIEW', tabId: inlineTabId, assetId: asset.id, token: inlineToken })
-        .then((response) => {
-          if (!cancelled && response?.ok && typeof response.data === 'string' && response.data.startsWith('data:image/') && response.data.length <= 128 * 1024) {
-            setInlinePreview({ token: inlineToken, url: response.data });
-          }
-        }).catch(() => undefined);
-    }
-    return () => { cancelled = true; };
-  }, [asset.id, inlineToken, inlineTabId]);
   const meta = kindMeta[asset.kind];
   const previewUrl = mediaArtworkDisplayUrl(
-    asset.kind === 'image' ? (inlineToken && inlinePreview?.token === inlineToken ? inlinePreview.url : asset.url) : asset.poster,
+    asset.kind === 'image' ? (inlineToken ? inlinePreviewUrl : asset.url) : asset.poster,
     asset.pageUrl,
   );
   const previewAttempt = `${asset.id}\u0000${previewUrl ?? ''}`;
@@ -112,6 +104,7 @@ export function MediaCard({
 
   return (
     <article
+      ref={cardRef}
       className={`media-card${compact ? ' media-card--compact' : ''}${selected ? ' is-selected' : ''}${!asset.downloadable && onResolve ? ' media-card--resolvable' : ''}`}
     >
       {selectable ? (
@@ -163,17 +156,23 @@ export function MediaCard({
           type="button"
           className="media-card__download"
           onClick={onDownload}
+          disabled={downloading}
+          aria-busy={downloading}
           aria-label={uiText('E0032', { p1: assetTitle(asset) })}
           title={uiText('E0033')}
         >
-          <Icon name="download" size={17} />
+          <Icon
+            name={downloading ? 'spinner' : 'download'}
+            size={17}
+            className={downloading ? 'spin' : undefined}
+          />
         </button>
       ) : !asset.downloadable && onResolve ? (
         <button
           type="button"
           className="media-card__resolve"
           onClick={onResolve}
-          disabled={resolving}
+          disabled={resolving || resolveDisabled}
           aria-label={`${resolving ? uiText('E0034') : uiText('E0035')} ${assetTitle(asset)}`}
           title={resolving ? uiText('E0036') : uiText('E0035')}
         >

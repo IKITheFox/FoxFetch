@@ -1,3 +1,4 @@
+import { withBlobReadScope } from './blob-read-scope';
 import {
   ALL_FORMATS,
   BlobSource,
@@ -20,27 +21,34 @@ import {
   type VideoCodec,
 } from 'mediabunny';
 import { planCapturedAudioRuns, planCapturedVideoGops } from './captured-timeline';
+import { buildCapturedWindowMp4 } from './captured-window-remux';
 import {
   createDeferredCommitFileTarget,
+  openMergeWritable,
   type DeferredCommitFileTarget,
 } from './deferred-file-target';
 import { mergeError, MergeError, normalizeMergeError } from './errors';
-import { checkMergeAborted, withMergeDeadline } from './runtime-control';
+import { equalMergeBytes as equalBytes } from './output-blob';
+import { checkMergeAborted, MERGE_RUNTIME_LIMITS, withMergeDeadline } from './runtime-control';
 import {
-  createDolbyVisionHevcCompatibilityView,
+  createHevcSampleDescriptionView,
   transplantDolbyVisionSampleEntry,
 } from './dolby-vision-passthrough';
 import {
+  assessDolbyVisionPassthroughSource,
   extractIsoBmffDynamicRangeEvidence,
   verifyIsoBmffDynamicRangePreservation,
   type VideoPacketEquivalenceEvidence,
 } from './isobmff-dynamic-range';
 import { unavailableNativeFfmpegHelper } from './native-ffmpeg-helper';
 import { createPrivateMergeOutput } from './private-output';
-import { inspectIsoBmffTimeline } from './iso-bmff-timeline';
-import { inspectFragmentPresentationTimeline } from './fragment-presentation-timeline';
+import { inspectIsoBmffTimeline, type IsoBmffTimeline } from './iso-bmff-timeline';
+import {
+  inspectFragmentPresentationTimeline,
+  type FragmentPresentationTimeline,
+} from './fragment-presentation-timeline';
 import { restoreFinalPresentationDuration } from './final-presentation-duration';
-import { packetTimelineMismatch } from './packet-timeline';
+import { packetTimelineMismatch, validMediaDuration, validPacketTime, type PacketTimeContext } from './packet-timeline';
 import { videoConfigurationDiagnostic } from './configuration-diagnostic';
 import {
   prepareCapturedBlobPair,
@@ -63,6 +71,8 @@ import type {
 } from './types';
 
 export interface RemuxOptions extends MergeProbeOptions {
+  /** Temporary outputs remain cancellable after native close; final outputs must finish readback. */
+  outputDisposition?: 'temporary' | 'final';
   onProgress?: (progress: RemuxProgress) => void;
   metadata?: ResolvedMergeMediaMetadata;
   /** Optional source ISO 639-2/T tag; absent keeps existing callers unchanged. */
@@ -126,37 +136,74 @@ function stagedLocalProgress(progress: RemuxProgress, downloadedBytes: number): 
 }
 
 class ByteRangeCounter {
-  private ranges: Array<{ start: number; end: number }> = [];
+  private readonly ranges: Array<{ start: number; end: number }> = [];
+  private covered = 0;
 
   add(start: number, end: number): number {
-    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return this.total;
-    let nextStart = start;
-    let nextEnd = end;
-    const merged: Array<{ start: number; end: number }> = [];
-    let inserted = false;
-
-    for (const range of this.ranges) {
-      if (range.end < nextStart) {
-        merged.push(range);
-      } else if (nextEnd < range.start) {
-        if (!inserted) {
-          merged.push({ start: nextStart, end: nextEnd });
-          inserted = true;
-        }
-        merged.push(range);
-      } else {
-        nextStart = Math.min(nextStart, range.start);
-        nextEnd = Math.max(nextEnd, range.end);
-      }
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start)
+      return this.covered;
+    const ranges = this.ranges;
+    const tail = ranges[ranges.length - 1];
+    if (!tail || start > tail.end) {
+      ranges.push({ start, end });
+      this.covered += end - start;
+      return this.covered;
     }
-
-    if (!inserted) merged.push({ start: nextStart, end: nextEnd });
-    this.ranges = merged;
-    return this.total;
+    if (start >= tail.start) {
+      if (end > tail.end) {
+        this.covered += end - tail.end;
+        tail.end = end;
+      }
+      return this.covered;
+    }
+    // Find the first touching half-open range. Subtract replaced lengths
+    // before adding the union so intermediate counts stay exact.
+    let lo = 0;
+    let hi = ranges.length - 1;
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      if (ranges[mid]!.end < start) lo = mid + 1;
+      else hi = mid;
+    }
+    const first = ranges[lo]!;
+    if (start >= first.start && end <= first.end) return this.covered;
+    let next = lo;
+    while (next < ranges.length && ranges[next]!.start <= end) {
+      const range = ranges[next++]!;
+      this.covered -= range.end - range.start;
+      start = Math.min(start, range.start);
+      end = Math.max(end, range.end);
+    }
+    ranges.splice(lo, next - lo, { start, end });
+    this.covered += end - start;
+    return this.covered;
   }
 
   get total(): number {
-    return this.ranges.reduce((sum, range) => sum + range.end - range.start, 0);
+    return this.covered;
+  }
+}
+
+function subscribeMergeReads(prepared: PreparedMergePair, reportRead: (bytes: number) => void) {
+  const video = new ByteRangeCounter();
+  const audio = new ByteRangeCounter();
+  const removeVideo = prepared.video.source.on('read', ({ start, end }) => {
+    reportRead(video.add(start, end) + audio.total);
+  });
+  try {
+    const removeAudio = prepared.audio.source.on('read', ({ start, end }) => {
+      reportRead(video.total + audio.add(start, end));
+    });
+    return (completed: boolean) => {
+      const errors: unknown[] = [];
+      for (const remove of [removeVideo, removeAudio]) {
+        try { remove(); } catch (error) { errors.push(error); }
+      }
+      if (completed && errors.length) throw errors[0];
+    };
+  } catch (error) {
+    try { removeVideo(); } catch { /* Preserve the subscription failure. */ }
+    throw error;
   }
 }
 
@@ -184,16 +231,16 @@ function applyOutputMetadata(output: Output, metadata: ResolvedMergeMediaMetadat
   });
 }
 
-function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
-  if (left.byteLength !== right.byteLength) return false;
-  for (let index = 0; index < left.byteLength; index += 1) {
-    if (left[index] !== right[index]) return false;
-  }
-  return true;
-}
-
 function report(options: RemuxOptions, progress: RemuxProgress): void {
   options.onProgress?.(progress);
+}
+
+/** A private file is not user publication; its owner can still cancel and remove it. */
+function afterCommitOptions(options: RemuxOptions): RemuxOptions {
+  if (options.outputDisposition === 'temporary') return options;
+  const verificationOptions = { ...options };
+  delete verificationOptions.signal;
+  return verificationOptions;
 }
 
 function assertPacketCopy(output: Output, plan: MergePlan): void {
@@ -279,16 +326,35 @@ function fingerprintInteger(fingerprint: PacketFingerprint, value: number): void
   fingerprintByte(fingerprint, Math.floor(normalized / 0x1_0000_0000_00) & 0xff);
 }
 
+function fingerprintPayload(fingerprint: PacketFingerprint, bytes: Uint8Array): void {
+  const length = bytes.byteLength;
+  if (length === 0) {
+    // As with typed-array iteration, reject detached input even if its length reads as zero.
+    bytes.values();
+    return;
+  }
+  let a = fingerprint.hashA;
+  let b = fingerprint.hashB;
+  for (let index = 0; index < length; index++) {
+    const byte = bytes[index]!;
+    a = Math.imul(a ^ byte, 0x01000193);
+    b = Math.imul(b ^ byte, 0x5bd1e995);
+  }
+  fingerprint.hashA = a >>> 0;
+  fingerprint.hashB = b >>> 0;
+  fingerprint.byteLength += length;
+}
+
 function fingerprintPacket(fingerprint: PacketFingerprint, packet: EncodedPacket): void {
   fingerprintByte(fingerprint, packet.type === 'key' ? 1 : 0);
   fingerprintInteger(fingerprint, Math.round((packet.timestamp + 3600) * 1_000_000));
   fingerprintInteger(fingerprint, Math.round(packet.duration * 1_000_000));
   fingerprintInteger(fingerprint, packet.byteLength);
-  for (const byte of packet.data) fingerprintByte(fingerprint, byte);
+  fingerprintPayload(fingerprint, packet.data);
   const alpha = packet.sideData.alpha;
   if (alpha) {
     fingerprintByte(fingerprint, 0xa1);
-    for (const byte of alpha) fingerprintByte(fingerprint, byte);
+    fingerprintPayload(fingerprint, alpha);
   }
 }
 
@@ -407,109 +473,255 @@ async function packetSequence(
   }
 }
 
+interface StagedPacketComparison {
+  source: InputVideoTrack | InputAudioTrack;
+  timing: Omit<PacketTimeContext, 'packetIndex'>;
+  sourceEdit?: FiniteEditCoverage;
+}
+
+interface FiniteEditCoverage {
+  start: number;
+  end: number;
+  tolerance: number;
+  firstPacketStart: number;
+  lastPacketEnd: number;
+}
+
+function finiteEditCoverage(
+  timeline: IsoBmffTimeline | null | undefined,
+  trackId: number,
+): FiniteEditCoverage | undefined {
+  const track = timeline?.tracks.find((candidate) => candidate.id === trackId);
+  const edit = track?.edit;
+  if (!timeline || !track || !edit || edit.openEnded) return;
+  const tick = 1 / track.timescale;
+  // Packet timestamps already include the demuxer's mediaTime subtraction and
+  // rounded leading gap. Compare in that clock, without reapplying the offset.
+  const start = Math.round((edit.emptyDuration / timeline.movieTimescale) * track.timescale) * tick;
+  return {
+    start,
+    end: start + edit.mediaDuration / timeline.movieTimescale,
+    // The muxer rounds the movie duration, DTS and video composition offsets.
+    tolerance: 0.5 / timeline.movieTimescale + (track.kind === 'video' ? 2 : 1) * tick,
+    firstPacketStart: Infinity,
+    lastPacketEnd: -Infinity,
+  };
+}
+
+function observeEditPacket(coverage: FiniteEditCoverage, packet: EncodedPacket): void {
+  // Decode order is not presentation order, and AAC can have a short tail.
+  coverage.firstPacketStart = Math.min(coverage.firstPacketStart, packet.timestamp);
+  coverage.lastPacketEnd = Math.max(coverage.lastPacketEnd, packet.timestamp + packet.duration);
+}
+
+function checkEditCoverage(
+  coverage: FiniteEditCoverage,
+  kind: 'video' | 'audio',
+  source: boolean,
+): void {
+  const { start, end, firstPacketStart, lastPacketEnd, tolerance } = coverage;
+  const floatingError = 8 * Number.EPSILON * Math.max(1, Math.abs(start), Math.abs(end));
+  if (
+    Number.isFinite(firstPacketStart) &&
+    Number.isFinite(lastPacketEnd) &&
+    floatingError <= tolerance &&
+    firstPacketStart >= start - tolerance - floatingError &&
+    lastPacketEnd <= end + tolerance + floatingError
+  ) return;
+  throw mergeError(
+    source ? 'TIMELINE_MISMATCH' : 'OUTPUT_TIMELINE_MISMATCH',
+    source ? '来源编辑区间未覆盖完整媒体包，无法保真合并。' : '合并文件的编辑区间截断了媒体包。',
+    {
+      stage: kind === 'video' ? 'verify-video' : 'verify-audio',
+      reason: source ? 'SOURCE_EDIT_LIST_UNSUPPORTED' : 'PACKET_TIMELINE_MISMATCH',
+      canDownloadSeparately: true,
+    },
+  );
+}
+
+interface VerificationReportClock {
+  lastReportAt?: number;
+}
+
+function shouldReportVerificationProgress(
+  packetCount: number,
+  clock: VerificationReportClock,
+): boolean {
+  const now = performance.now();
+  const timed =
+    Number.isFinite(now) &&
+    clock.lastReportAt !== undefined &&
+    now - clock.lastReportAt >= MERGE_RUNTIME_LIMITS.heartbeatMs;
+  if (packetCount !== 1 && packetCount % 256 !== 0 && !timed) return false;
+  if (Number.isFinite(now) && (clock.lastReportAt === undefined || now >= clock.lastReportAt)) {
+    clock.lastReportAt = now;
+  }
+  return true;
+}
+
 async function* controlledPackets(
   track: InputVideoTrack | InputAudioTrack,
   options: RemuxOptions,
   dispose: () => void,
+  progress: VerificationReportClock & { packets: number },
+  kind: 'video' | 'audio',
+  outputEdit?: FiniteEditCoverage,
+  comparison?: StagedPacketComparison,
 ) {
-  const sequence = new EncodedPacketSink(track).packets(undefined, undefined, {
-    metadataOnly: true,
-  });
-  const packets = sequence[Symbol.asyncIterator]();
-  let count = 0;
-  while (true) {
-    checkMergeAborted(options.signal);
-    const packet = await withMergeDeadline(packets.next(), {
+  const metadataPackets = (input: InputVideoTrack | InputAudioTrack) =>
+    new EncodedPacketSink(input).packets(undefined, undefined, { metadataOnly: true });
+  const packets = metadataPackets(track);
+  const source = comparison && metadataPackets(comparison.source);
+  const read = <T>(operation: Promise<T>) =>
+    withMergeDeadline(operation, {
       ...(options.signal ? { signal: options.signal } : {}),
       stage: 'verify-output',
       onStop: dispose,
     });
-    if (packet.done) return;
-    count += 1;
-    if (count === 1 || count % 256 === 0) {
-      report(options, {
-        phase: 'verifying',
-        stage: 'verify-output',
-        ratio: null,
-        packetCount: count,
-        message: '正在检查视频和音频的播放时间信息。',
-      });
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  let count = 0;
+  try {
+    while (true) {
+      checkMergeAborted(options.signal);
+      const [packet, original] = source
+        ? await read(Promise.all([packets.next(), source.next()]))
+        : [await read(packets.next()), undefined];
+      if (comparison && original) {
+        const timeline =
+          !original.done && !packet.done
+            ? packetTimelineMismatch(original.value, packet.value, {
+                ...comparison.timing,
+                packetIndex: count,
+              })
+            : undefined;
+        if (packet.done !== original.done || timeline) {
+          throw mergeError('OUTPUT_TIMELINE_MISMATCH', '合并会改变原始轨道时间轴，可以分别保存原轨。', {
+            stage: comparison.timing.track === 'video' ? 'verify-video' : 'verify-audio',
+            reason: 'PACKET_TIMELINE_MISMATCH',
+            canDownloadSeparately: true,
+            ...(timeline ? { timeline } : {}),
+          });
+        }
+      }
+      if (packet.done) {
+        if (comparison?.sourceEdit) checkEditCoverage(comparison.sourceEdit, kind, true);
+        if (outputEdit) checkEditCoverage(outputEdit, kind, false);
+        return;
+      }
+      if (comparison?.sourceEdit && original && !original.done)
+        observeEditPacket(comparison.sourceEdit, original.value);
+      if (outputEdit) observeEditPacket(outputEdit, packet.value);
+      count += 1;
+      // Both tracks feed the same verification stage. Keep their local index
+      // for timeline comparison and report actual work across both readers.
+      const checkedPackets = ++progress.packets;
+      if (shouldReportVerificationProgress(checkedPackets, progress)) {
+        report(options, {
+          phase: 'verifying',
+          stage: 'verify-output',
+          ratio: null,
+          packetCount: checkedPackets,
+          message: '正在检查视频和音频的播放时间信息。',
+        });
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+      yield packet.value;
     }
-    yield packet.value;
+  } finally {
+    await packets.return();
+    await source?.return();
   }
 }
 
-async function verifyVideoPacketTimeline(
-  track: InputVideoTrack,
-  options: RemuxOptions,
-  dispose: () => void,
-): Promise<void> {
+function createOutputPacketTimelineCheck(kind: 'video' | 'audio') {
   let packetCount = 0;
   let currentGopMax = Number.NEGATIVE_INFINITY;
   let previousGopMax: number | null = null;
-
-  for await (const packet of controlledPackets(track, options, dispose)) {
-    if (packet.timestamp < -PACKET_TIMESTAMP_EPSILON_SECONDS) {
-      throw mergeError('OUTPUT_TIMELINE_MISMATCH', '输出视频轨包含负时间戳。', {
-        canDownloadSeparately: true,
-      });
-    }
-    if (packet.type === 'key') {
-      if (Number.isFinite(currentGopMax)) previousGopMax = currentGopMax;
-      currentGopMax = packet.timestamp;
-    } else if (packetCount === 0) {
-      throw mergeError('OUTPUT_TIMELINE_MISMATCH', '输出视频轨没有从关键帧开始。', {
-        canDownloadSeparately: true,
-      });
-    }
-    if (
-      previousGopMax !== null &&
-      packet.timestamp + PACKET_TIMESTAMP_EPSILON_SECONDS < previousGopMax
-    ) {
-      throw mergeError(
-        'OUTPUT_TIMELINE_MISMATCH',
-        `输出视频 GOP 时间戳倒退（${packet.timestamp.toFixed(6)} < ${previousGopMax.toFixed(6)}）。`,
-        { canDownloadSeparately: true },
-      );
-    }
-    currentGopMax = Math.max(currentGopMax, packet.timestamp);
-    packetCount += 1;
-  }
-
-  if (packetCount === 0) {
-    throw mergeError('OUTPUT_TRACK_MISMATCH', '输出视频轨没有媒体 packet。', {
-      canDownloadSeparately: true,
-    });
-  }
+  let previousTimestamp = Number.NEGATIVE_INFINITY;
+  return {
+    observe(packet: EncodedPacket) {
+      if (!validPacketTime(packet)) {
+        throw mergeError('OUTPUT_TIMELINE_MISMATCH', '输出包时间戳或时长无效。', {
+          canDownloadSeparately: true,
+        });
+      }
+      if (kind === 'audio') {
+        if (
+          packet.timestamp < -PACKET_TIMESTAMP_EPSILON_SECONDS ||
+          packet.timestamp + PACKET_TIMESTAMP_EPSILON_SECONDS < previousTimestamp
+        ) {
+          throw mergeError('OUTPUT_TIMELINE_MISMATCH', '输出音频轨时间戳倒退或为负数。', {
+            canDownloadSeparately: true,
+          });
+        }
+        previousTimestamp = packet.timestamp;
+      } else {
+        if (packet.timestamp < -PACKET_TIMESTAMP_EPSILON_SECONDS) {
+          throw mergeError('OUTPUT_TIMELINE_MISMATCH', '输出视频轨包含负时间戳。', {
+            canDownloadSeparately: true,
+          });
+        }
+        if (packet.type === 'key') {
+          if (Number.isFinite(currentGopMax)) previousGopMax = currentGopMax;
+          currentGopMax = packet.timestamp;
+        } else if (packetCount === 0) {
+          throw mergeError('OUTPUT_TIMELINE_MISMATCH', '输出视频轨没有从关键帧开始。', {
+            canDownloadSeparately: true,
+          });
+        }
+        if (
+          previousGopMax !== null &&
+          packet.timestamp + PACKET_TIMESTAMP_EPSILON_SECONDS < previousGopMax
+        ) {
+          throw mergeError(
+            'OUTPUT_TIMELINE_MISMATCH',
+            '输出视频 GOP 时间戳倒退（' + packet.timestamp.toFixed(6) + ' < ' + previousGopMax.toFixed(6) + '）。',
+            { canDownloadSeparately: true },
+          );
+        }
+        currentGopMax = Math.max(currentGopMax, packet.timestamp);
+      }
+      packetCount += 1;
+    },
+    finish() {
+      if (packetCount === 0) {
+        const track = kind === 'video' ? '视频' : '音频';
+        throw mergeError('OUTPUT_TRACK_MISMATCH', '输出' + track + '轨没有媒体 packet。', {
+          canDownloadSeparately: true,
+        });
+      }
+    },
+  };
 }
 
-async function verifyAudioPacketTimeline(
-  track: InputAudioTrack,
-  options: RemuxOptions,
-  dispose: () => void,
+async function verifyOutputPacketTimeline(
+  packets: AsyncIterable<EncodedPacket>,
+  kind: 'video' | 'audio',
 ): Promise<void> {
-  let packetCount = 0;
-  let previousTimestamp = Number.NEGATIVE_INFINITY;
+  const check = createOutputPacketTimelineCheck(kind);
+  for await (const packet of packets) check.observe(packet);
+  check.finish();
+}
 
-  for await (const packet of controlledPackets(track, options, dispose)) {
-    if (
-      packet.timestamp < -PACKET_TIMESTAMP_EPSILON_SECONDS ||
-      packet.timestamp + PACKET_TIMESTAMP_EPSILON_SECONDS < previousTimestamp
-    ) {
-      throw mergeError('OUTPUT_TIMELINE_MISMATCH', '输出音频轨时间戳倒退或为负数。', {
-        canDownloadSeparately: true,
-      });
-    }
-    previousTimestamp = packet.timestamp;
-    packetCount += 1;
-  }
+interface OutputTimelineObservation {
+  readonly blob: Blob;
+  readonly timeline: IsoBmffTimeline | null;
+}
 
-  if (packetCount === 0) {
-    throw mergeError('OUTPUT_TRACK_MISMATCH', '输出音频轨没有媒体 packet。', {
-      canDownloadSeparately: true,
-    });
-  }
+interface SourceFragmentObservation {
+  readonly blob: Blob;
+  readonly timeline: FragmentPresentationTimeline | null;
+}
+
+interface OutputVerificationReader {
+  readonly blob: Blob;
+  readonly input: Input;
+}
+
+function openVerificationInput(blob: Blob): Input {
+  return new Input({
+    formats: ALL_FORMATS,
+    source: new BlobSource(blob, { maxCacheSize: OUTPUT_VERIFY_BLOB_CACHE_BYTES }),
+  });
 }
 
 async function verifyOutputBlob(
@@ -517,6 +729,9 @@ async function verifyOutputBlob(
   plan: MergePlan,
   expectedMetadata?: ResolvedMergeMediaMetadata,
   options: RemuxOptions = {},
+  stagedSource?: PreparedMergePair,
+  outputReader?: OutputVerificationReader,
+  checkOutputPackets?: (timing: OutputTimelineObservation) => Promise<void>,
 ): Promise<OutputVerification> {
   if (file.size <= 0) {
     throw mergeError('OUTPUT_PARSE_FAILED', '生成的文件为空，处理未完成。', {
@@ -524,10 +739,8 @@ async function verifyOutputBlob(
     });
   }
 
-  const input = new Input({
-    formats: ALL_FORMATS,
-    source: new BlobSource(file, { maxCacheSize: OUTPUT_VERIFY_BLOB_CACHE_BYTES }),
-  });
+  const borrowed = outputReader?.blob === file ? outputReader.input : undefined;
+  const input = borrowed ?? openVerificationInput(file);
   const dispose = () => input.dispose();
   options.signal?.addEventListener('abort', dispose, { once: true });
   const step = <T>(operation: Promise<T>) =>
@@ -578,17 +791,66 @@ async function verifyOutputBlob(
       );
     }
 
-    await Promise.all([
-      verifyVideoPacketTimeline(videoTrack, options, dispose),
-      verifyAudioPacketTimeline(audioTrack, options, dispose),
-    ]);
-    const [videoFirstTimestamp, audioFirstTimestamp] = await Promise.all([
+    // Read original packet metadata for both tracks alongside the output pass.
+    // Flat MP4 can fill a fragment gap, and the flat companion track must also
+    // retain its original timeline when this staged pair requires strict proof.
+    const timing = plan.container === 'mp4'
+      ? await step(inspectIsoBmffTimeline(file, options.signal))
+      : null;
+    const compare = async (
+      kind: 'video' | 'audio',
+      output: InputVideoTrack | InputAudioTrack,
+    ): Promise<StagedPacketComparison | undefined> => {
+      if (!stagedSource) return;
+      const source = stagedSource[kind].track;
+      const [sourceTimescale, outputTimescale] = await step(
+        Promise.all([source.getTimeResolution(), output.getTimeResolution()]),
+      );
+      const descriptor = timing?.tracks.find((track) => track.id === output.id);
+      if (!timing || !descriptor || descriptor.kind !== kind || descriptor.timescale !== outputTimescale) {
+        throw mergeError('OUTPUT_TIMELINE_MISMATCH', '无法核对合并文件的分片时间轴。', {
+          reason: 'PACKET_TIMELINE_MISMATCH',
+          stage: kind === 'video' ? 'verify-video' : 'verify-audio',
+          canDownloadSeparately: true,
+        });
+      }
+      const sourceEdit = finiteEditCoverage(stagedSource.finiteEditSources?.[kind], source.id);
+      return {
+        source,
+        ...(sourceEdit && { sourceEdit }),
+        timing: {
+          track: kind,
+          originSeconds: sharedTimelineOriginSeconds(plan.video, plan.audio),
+          sourceTimescale,
+          outputTimescale,
+          outputMovieTimescale: timing.movieTimescale,
+          outputUsesEditList: descriptor.edit != null,
+        },
+      };
+    };
+    const [videoComparison, audioComparison] = stagedSource
+      ? await Promise.all([compare('video', videoTrack), compare('audio', audioTrack)])
+      : [];
+    if (checkOutputPackets) {
+      await checkOutputPackets({ blob: file, timeline: timing });
+    } else {
+      const verificationProgress: VerificationReportClock & { packets: number } = { packets: 0 };
+      await Promise.all([
+        verifyOutputPacketTimeline(controlledPackets(videoTrack, options, dispose, verificationProgress,
+          'video', finiteEditCoverage(timing, videoTrack.id), videoComparison), 'video'),
+        verifyOutputPacketTimeline(controlledPackets(audioTrack, options, dispose, verificationProgress,
+          'audio', finiteEditCoverage(timing, audioTrack.id), audioComparison), 'audio'),
+      ]);
+    }
+    const [videoFirstTimestamp, audioFirstTimestamp] = await step(Promise.all([
       videoTrack.getFirstTimestamp(),
       audioTrack.getFirstTimestamp(),
-    ]);
+    ]));
+    checkMergeAborted(options.signal);
     const expectedOffset = plan.audio.firstTimestampSeconds - plan.video.firstTimestampSeconds;
     const actualOffset = audioFirstTimestamp - videoFirstTimestamp;
-    if (Math.abs(actualOffset - expectedOffset) > 0.05) {
+    if (!Number.isFinite(expectedOffset) || !Number.isFinite(actualOffset) ||
+        Math.abs(actualOffset - expectedOffset) > 0.05) {
       throw mergeError(
         'OUTPUT_AV_OFFSET_MISMATCH',
         `输出音画起点偏移异常（期望 ${expectedOffset.toFixed(3)} 秒，实际 ${actualOffset.toFixed(3)} 秒）。`,
@@ -596,6 +858,11 @@ async function verifyOutputBlob(
       );
     }
 
+    if (!validMediaDuration(durationSeconds) || !validMediaDuration(plan.estimatedDurationSeconds)) {
+      throw mergeError('OUTPUT_TIMELINE_MISMATCH', '输出或预估时长无效。', {
+        canDownloadSeparately: true,
+      });
+    }
     if (durationSeconds !== null && plan.estimatedDurationSeconds !== null) {
       const difference = Math.abs(durationSeconds - plan.estimatedDurationSeconds);
       const tolerance = Math.max(2, Math.min(10, plan.estimatedDurationSeconds * 0.01));
@@ -649,14 +916,28 @@ async function verifyOutputBlob(
     };
   } catch (error) {
     if (error instanceof MergeError) throw error;
+    if (error && typeof error === 'object' && 'name' in error && error.name === 'AbortError') {
+      throw normalizeMergeError(error);
+    }
     throw mergeError('OUTPUT_PARSE_FAILED', '无法解析生成的文件，处理未完成。', {
       cause: error,
       canDownloadSeparately: true,
     });
   } finally {
     options.signal?.removeEventListener('abort', dispose);
-    input.dispose();
+    if (!borrowed) input.dispose();
   }
+}
+
+function readVerificationFile(handle: FileSystemFileHandleLike, options: RemuxOptions): Promise<File> {
+  const { signal } = afterCommitOptions(options);
+  checkMergeAborted(signal);
+  // The enclosing BlobReadScope still owns the native snapshot acquisition
+  // until it settles, even if verification times out first.
+  return withMergeDeadline(handle.getFile(), {
+    ...(signal ? { signal } : {}),
+    stage: 'verify-output',
+  });
 }
 
 async function verifyOutput(
@@ -664,8 +945,9 @@ async function verifyOutput(
   plan: MergePlan,
   expectedMetadata?: ResolvedMergeMediaMetadata,
   options: RemuxOptions = {},
+  stagedSource?: PreparedMergePair,
 ): Promise<OutputVerification> {
-  return verifyOutputBlob(await handle.getFile(), plan, expectedMetadata, options);
+  return verifyOutputBlob(await readVerificationFile(handle, options), plan, expectedMetadata, options, stagedSource);
 }
 
 /**
@@ -680,22 +962,31 @@ export async function comparePacketContent(
   timelineOriginSeconds: number,
   options: RemuxOptions = {},
 ): Promise<VideoPacketEquivalenceEvidence> {
-  const sourceInput = new Input({
-    formats: ALL_FORMATS,
-    source: new BlobSource(sourceBlob, { maxCacheSize: OUTPUT_VERIFY_BLOB_CACHE_BYTES }),
-  });
-  const outputInput = new Input({
-    formats: ALL_FORMATS,
-    source: new BlobSource(outputBlob, { maxCacheSize: OUTPUT_VERIFY_BLOB_CACHE_BYTES }),
-  });
+  return comparePacketContentForSnapshot(sourceBlob, outputBlob, kind, timelineOriginSeconds, options);
+}
+
+async function comparePacketContentForSnapshot(
+  sourceBlob: Blob,
+  outputBlob: Blob,
+  kind: 'video' | 'audio',
+  timelineOriginSeconds: number,
+  options: RemuxOptions,
+  outputObservation?: OutputTimelineObservation & { readonly input: Input },
+  sourceFragments?: SourceFragmentObservation,
+): Promise<VideoPacketEquivalenceEvidence> {
+  const sourceInput = openVerificationInput(sourceBlob);
+  const borrowed = outputObservation?.blob === outputBlob ? outputObservation : undefined;
+  const outputInput = borrowed?.input ?? openVerificationInput(outputBlob);
+  const outputTimelineCheck = borrowed ? createOutputPacketTimelineCheck(kind) : undefined;
   let sourcePacketCount = 0;
   let outputPacketCount = 0;
   let sourceBytes = 0;
   let outputBytes = 0;
+  const verificationClock: VerificationReportClock = {};
   const stage = kind === 'video' ? 'verify-video' : 'verify-audio';
   const dispose = () => {
     sourceInput.dispose();
-    outputInput.dispose();
+    if (!borrowed) outputInput.dispose();
   };
   options.signal?.addEventListener('abort', dispose, { once: true });
   const step = <T>(operation: Promise<T>) =>
@@ -728,16 +1019,24 @@ export async function comparePacketContent(
         sourceTrack.getTimeResolution(),
         outputTrack.getTimeResolution(),
         inspectIsoBmffTimeline(sourceBlob, options.signal, kind),
-        inspectIsoBmffTimeline(outputBlob, options.signal, kind),
+        borrowed
+          ? borrowed.timeline
+          : inspectIsoBmffTimeline(outputBlob, options.signal, kind),
       ]),
     );
     const outputTrackTimeline = outputTimeline?.tracks.find((track) => track.id === outputTrack.id);
     const sourceTrackTimeline = sourceTimeline?.tracks.find((track) => track.id === sourceTrack.id);
+    const sourceCoverage = finiteEditCoverage(sourceTimeline, sourceTrack.id);
+    const outputCoverage = finiteEditCoverage(outputTimeline, outputTrack.id);
     const sourceEdit = sourceTrackTimeline?.edit;
-    const fragmentTimeline =
-      kind === 'video'
-        ? await inspectFragmentPresentationTimeline(sourceBlob, options.signal)
-        : null;
+    let fragmentTimeline: FragmentPresentationTimeline | null = null;
+    if (kind === 'video') {
+      // Fragment offsets and packet sequence numbers belong to the inspected
+      // Blob. A derived Dolby Vision view must establish its own observation.
+      fragmentTimeline = sourceFragments?.blob === sourceBlob
+        ? sourceFragments.timeline
+        : await inspectFragmentPresentationTimeline(sourceBlob, options.signal);
+    }
     if (
       fragmentTimeline &&
       (fragmentTimeline.trackId !== sourceTrack.id ||
@@ -771,6 +1070,11 @@ export async function comparePacketContent(
         const complete =
           source.done === output.done &&
           (!fragmentTimeline || sourcePacketCount === fragmentTimeline.samples.length);
+        if (complete) {
+          if (sourceCoverage) checkEditCoverage(sourceCoverage, kind, true);
+          if (outputCoverage) checkEditCoverage(outputCoverage, kind, false);
+          outputTimelineCheck?.finish();
+        }
         return {
           equivalent: complete,
           ...(!complete ? { mismatch: 'count' as const } : {}),
@@ -780,8 +1084,11 @@ export async function comparePacketContent(
           outputBytes,
         };
       }
+      outputTimelineCheck?.observe(output.value);
       sourcePacketCount += 1;
       outputPacketCount += 1;
+      if (sourceCoverage) observeEditPacket(sourceCoverage, source.value);
+      if (outputCoverage) observeEditPacket(outputCoverage, output.value);
       sourceBytes += source.value.byteLength;
       outputBytes += output.value.byteLength;
       const sourceAlpha = source.value.sideData.alpha;
@@ -848,7 +1155,7 @@ export async function comparePacketContent(
           outputBytes,
         };
       }
-      if (sourcePacketCount === 1 || sourcePacketCount % 256 === 0) {
+      if (shouldReportVerificationProgress(sourcePacketCount, verificationClock)) {
         report(options, {
           phase: 'verifying',
           stage,
@@ -861,8 +1168,7 @@ export async function comparePacketContent(
     }
   } finally {
     options.signal?.removeEventListener('abort', dispose);
-    sourceInput.dispose();
-    outputInput.dispose();
+    dispose();
   }
 }
 
@@ -870,16 +1176,19 @@ async function verifyStagedDynamicRangeOutput(
   sourceVideo: Blob,
   sourceAudio: Blob,
   output: Blob,
-  completed: CompletedRemux,
+  completed: Pick<CompletedRemux, 'plan' | 'status'>,
+  sourceFragments: SourceFragmentObservation | undefined,
   expectedMetadata?: ResolvedMergeMediaMetadata,
   options: RemuxOptions = {},
 ): Promise<CompletedRemux> {
   const requirement = completed.plan.dynamicRangeVerification;
-  if (!requirement) return completed;
+  if (!requirement) {
+    throw mergeError('DYNAMIC_RANGE_UNVERIFIED', '缺少动态范围复验计划。');
+  }
 
   const [sourceEvidence, outputEvidence] = await Promise.all([
-    extractIsoBmffDynamicRangeEvidence(sourceVideo),
-    extractIsoBmffDynamicRangeEvidence(output),
+    extractIsoBmffDynamicRangeEvidence(sourceVideo, options.signal),
+    extractIsoBmffDynamicRangeEvidence(output, options.signal),
   ]);
   const configuration = {
     source: videoConfigurationDiagnostic(sourceEvidence),
@@ -888,10 +1197,21 @@ async function verifyStagedDynamicRangeOutput(
   let packetSource = sourceVideo;
   let packetOutput = output;
   if (requirement.range === 'Dolby Vision') {
+    const compatibilityView = async (
+      blob: Blob,
+      evidence: typeof sourceEvidence,
+    ): Promise<Blob> => {
+      const support = assessDolbyVisionPassthroughSource(evidence);
+      checkMergeAborted(options.signal);
+      if (!support.supported) throw new Error(support.reason);
+      return createHevcSampleDescriptionView(blob, options.signal);
+    };
     try {
+      // The evidence above comes from these exact snapshots. Reuse it for the
+      // eligibility gate while still validating the sample-entry view itself.
       [packetSource, packetOutput] = await Promise.all([
-        createDolbyVisionHevcCompatibilityView(sourceVideo),
-        createDolbyVisionHevcCompatibilityView(output),
+        compatibilityView(sourceVideo, sourceEvidence),
+        compatibilityView(output, outputEvidence),
       ]);
     } catch (error) {
       checkMergeAborted(options.signal);
@@ -908,30 +1228,82 @@ async function verifyStagedDynamicRangeOutput(
       );
     }
   }
+  const verifyBase = async (
+    reader?: OutputVerificationReader,
+    checkPackets?: (timing: OutputTimelineObservation) => Promise<void>,
+  ) => {
+    try {
+      return await verifyOutputBlob(
+        reader?.blob ?? packetOutput,
+        completed.plan,
+        expectedMetadata,
+        options,
+        undefined,
+        reader,
+        checkPackets,
+      );
+    } catch (error) {
+      const normalized = normalizeMergeError(error);
+      throw mergeError(normalized.detail.code, normalized.detail.message, {
+        ...normalized.detail,
+        configuration,
+        cause: error,
+      });
+    }
+  };
+  let comparison: [VideoPacketEquivalenceEvidence, VideoPacketEquivalenceEvidence] | undefined;
+  let comparisonFailure: { error: unknown } | undefined;
   let baseVerification: OutputVerification;
   try {
-    baseVerification = await verifyOutputBlob(
-      packetOutput,
-      completed.plan,
-      expectedMetadata,
-      options,
-    );
-  } catch (error) {
-    const normalized = normalizeMergeError(error);
-    throw mergeError(normalized.detail.code, normalized.detail.message, {
-      ...normalized.detail,
-      configuration,
-      cause: error,
+    baseVerification = await withBlobReadScope(async (scope) => {
+      const outputBlob = scope.own(packetOutput);
+      const outputReader = { blob: outputBlob, input: openVerificationInput(outputBlob) };
+      const checkPackets = async (timing: OutputTimelineObservation) => {
+        const videoBlob = scope.own(packetSource);
+        const audioBlob = scope.own(sourceAudio);
+        const fragments = sourceFragments?.blob === packetSource
+          ? { blob: videoBlob, timeline: sourceFragments.timeline }
+          : undefined;
+        const origin = sharedTimelineOriginSeconds(completed.plan.video, completed.plan.audio);
+        const sibling = new AbortController();
+        const comparisonOptions = {
+          ...options,
+          signal: options.signal ? AbortSignal.any([options.signal, sibling.signal]) : sibling.signal,
+        };
+        const observation = { ...timing, input: outputReader.input };
+        const pending = [
+          comparePacketContentForSnapshot(
+            videoBlob, outputBlob, 'video', origin, comparisonOptions, observation, fragments,
+          ),
+          comparePacketContentForSnapshot(
+            audioBlob, outputBlob, 'audio', origin, comparisonOptions, observation,
+          ),
+        ] as const;
+        try {
+          comparison = await Promise.all(pending);
+        } catch (error) {
+          comparisonFailure = { error };
+          sibling.abort(error);
+          await Promise.allSettled(pending);
+          throw error;
+        }
+      };
+      try {
+        return await verifyBase(outputReader, checkPackets);
+      } finally {
+        outputReader.input.dispose();
+      }
     });
+  } catch (error) {
+    if (!comparisonFailure) throw error;
+    // Retain the ordinary output checks and their diagnostic precedence when
+    // a combined comparison fails. The old reader and its native I/O have drained.
+    if (!options.signal?.aborted) await verifyBase();
+    throw comparisonFailure.error;
   }
-  const timelineOriginSeconds = sharedTimelineOriginSeconds(
-    completed.plan.video,
-    completed.plan.audio,
-  );
-  const [packets, audioPackets] = await Promise.all([
-    comparePacketContent(packetSource, packetOutput, 'video', timelineOriginSeconds, options),
-    comparePacketContent(sourceAudio, packetOutput, 'audio', timelineOriginSeconds, options),
-  ]);
+  if (!comparison) throw new Error('Missing dynamic-range packet verification');
+  const [packets, audioPackets] = comparison;
+  if (!packets.equivalent || !audioPackets.equivalent) baseVerification = await verifyBase();
   if (
     !audioPackets.equivalent ||
     audioPackets.sourcePacketCount !== audioPackets.outputPacketCount
@@ -1003,37 +1375,76 @@ async function verifyStagedDynamicRangeOutput(
   };
 }
 
-async function publishVerifiedBlob(
+/** Internal publication step; not a replacement for the caller's media verification. */
+export async function publishVerifiedBlob(
   blob: Blob,
   handle: FileSystemFileHandleLike,
   options: RemuxOptions,
+  phase: 'saving' | 'verifying' = 'saving',
 ): Promise<void> {
+  // Callers own a mutable options object; asynchronous file operations must
+  // retain the signal and callback that admitted this publication.
+  const { signal, onProgress } = options;
   let target: DeferredCommitFileTarget | null = null;
   let writer: WritableStreamDefaultWriter<import('mediabunny').StreamTargetChunk> | null = null;
+  let commitStarted = false;
+  const checkCancelled = () => {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  };
+  const copyStep = <T>(operation: Promise<T>) =>
+    withMergeDeadline(operation, { ...(signal ? { signal } : {}), stage: 'saving' });
+  const reportWrite = (ratio: number | null) => {
+    onProgress?.({
+      phase,
+      stage: 'saving',
+      ratio,
+      message: ratio === null ? '正在保存文件' : '保真复验通过，正在保存文件…',
+    });
+  };
   try {
-    if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    target = createDeferredCommitFileTarget(await handle.createWritable());
+    checkCancelled();
+    if (phase === 'verifying') {
+      // Staged output stays inside verification until the new file is read back.
+      reportWrite(null);
+      checkCancelled();
+    }
+    // copyStep owns the write deadline. On failure the real file must receive
+    // its abort even if the stream is still waiting for that write.
+    target = createDeferredCommitFileTarget(await openMergeWritable(handle, signal), signal, {
+      enforceWriteDeadline: false,
+    });
+    checkCancelled();
     writer = target.stream.getWriter();
     const chunkSize = 4 * 1024 * 1024;
-    for (let position = 0; position < blob.size; position += chunkSize) {
-      if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    const size = blob.size;
+    for (let position = 0; position < size; position += chunkSize) {
+      checkCancelled();
+      const end = Math.min(size, position + chunkSize);
       const data = new Uint8Array(
-        await blob.slice(position, Math.min(blob.size, position + chunkSize)).arrayBuffer(),
+        await copyStep(blob.slice(position, end).arrayBuffer()),
       );
-      await writer.write({ type: 'write', data, position });
-      report(options, {
-        phase: 'saving',
-        ratio: blob.size > 0 ? Math.min(1, (position + data.byteLength) / blob.size) : 1,
-        message: '保真复验通过，正在保存文件…',
-      });
+      checkCancelled();
+      if (data.byteLength !== end - position) throw new Error('Unexpected verified copy chunk length');
+      await copyStep(writer.write({ type: 'write', data, position }));
+      checkCancelled();
+      reportWrite(end / size);
     }
+    checkCancelled();
     await writer.close();
-    writer = null;
+    checkCancelled();
+    // No asynchronous gap between the last cancellation check and commit
+    // admission. Once native close begins, await its actual result: aborting
+    // cannot roll it back or truthfully relabel a commit failure as cancelled.
+    commitStarted = true;
     await target.commit();
   } catch (error) {
-    await writer?.abort(error).catch(() => undefined);
-    await target?.abort(error).catch(() => undefined);
-    if (options.signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+    const timedOut = !commitStarted && error instanceof MergeError && error.detail.reason === 'PARSER_TIMEOUT';
+    const cancelled = !commitStarted && !timedOut &&
+      (signal?.aborted || (error instanceof DOMException && error.name === 'AbortError'));
+    // Waiting on the stream first would prevent the native abort request
+    // from reaching a wedged write. Retain both operations through settlement.
+    await Promise.allSettled([target?.abort(error), writer?.abort(error)]);
+    if (cancelled) {
       throw mergeError('CANCELLED', '任务已取消，未生成可保存的文件。', {
         cause: error,
         canDownloadSeparately: true,
@@ -1041,20 +1452,92 @@ async function publishVerifiedBlob(
     }
     throw mergeError('OUTPUT_WRITE_FAILED', '无法将已检查的文件写入所选位置。', {
       cause: error,
+      stage: 'saving',
+      ...(timedOut && { reason: 'PARSER_TIMEOUT' }),
       canDownloadSeparately: true,
     });
+  } finally {
+    // close()/abort() settle the stream but do not release the writer lock.
+    writer?.releaseLock();
   }
+}
+
+async function verifyCopiedBlob(
+  blob: Blob,
+  target: FileSystemFileHandleLike,
+  options: RemuxOptions,
+  mismatchMessage: string,
+): Promise<File> {
+  const { signal } = afterCommitOptions(options);
+  const size = blob.size;
+  const read = <T>(operation: Promise<T>) =>
+    withMergeDeadline(operation, {
+      ...(signal ? { signal } : {}),
+      stage: 'verify-output',
+    });
+  const stored = await readVerificationFile(target, options);
+  const mismatch = () =>
+    mergeError('OUTPUT_WRITE_FAILED', mismatchMessage, {
+      stage: 'verify-output',
+      canDownloadSeparately: true,
+    });
+  if (stored.size !== size) throw mismatch();
+  const chunkSize = 4 * 1024 * 1024;
+  for (let from = 0; from < size; from += chunkSize) {
+    checkMergeAborted(signal);
+    const end = Math.min(size, from + chunkSize);
+    const [expected, actual] = await read(
+      Promise.all([
+        blob.slice(from, end).arrayBuffer(),
+        stored.slice(from, end).arrayBuffer(),
+      ]),
+    );
+    checkMergeAborted(signal);
+    if (expected.byteLength !== end - from || actual.byteLength !== end - from ||
+        !equalBytes(new Uint8Array(expected), new Uint8Array(actual))) throw mismatch();
+  }
+  return stored;
+}
+
+function needsStagedMp4TimingCheck(prepared: PreparedMergePair): boolean {
+  return (
+    (prepared.fragmentedSource != null || prepared.finiteEditSources != null) &&
+    prepared.plan.container === 'mp4' &&
+    !prepared.plan.dynamicRangeVerification
+  );
 }
 
 async function remuxPreparedPairToFile(
   prepared: PreparedMergePair,
   handle: FileSystemFileHandleLike,
   options: RemuxOptions = {},
-): Promise<CompletedRemux> {
+  onVerifiedFile?: (file: File) => void,
+): Promise<{ completed: CompletedRemux; file: File }> {
   let fileTarget: DeferredCommitFileTarget | null = null;
   let output: Output | null = null;
   let videoConversion: Conversion | null = null;
   let audioConversion: Conversion | null = null;
+  let initializing = true;
+  let disposed = false;
+  const disposeInputs = () => {
+    if (disposed) return;
+    disposed = true;
+    prepared.dispose();
+  };
+  const initialize = async (pending: Promise<Conversion>): Promise<Conversion> => {
+    try {
+      return await withMergeDeadline(pending, {
+        ...(options.signal ? { signal: options.signal } : {}),
+        stage: 'media-metadata',
+        onStop: disposeInputs,
+      });
+    } catch (error) {
+      // init has no abort handle. A late composable conversion owns its
+      // pumps, but never gets to execute or finalize the shared output.
+      void pending.then(late => late.cancel()).catch(() => undefined);
+      throw error;
+    }
+  };
   let cancelPromise: Promise<void> | null = null;
   let cancellationWindowOpen = true;
   let cancellationRequested = false;
@@ -1070,8 +1553,12 @@ async function remuxPreparedPairToFile(
   const onAbort = () => {
     if (!cancellationWindowOpen) return;
     cancellationRequested = true;
-    prepared.dispose();
-    void cancel();
+    // Mediabunny cannot cancel an output that is already finalizing.
+    void fileTarget?.abort(options.signal?.reason);
+    disposeInputs();
+    // While init is settling, the catch path must see the admitted converter
+    // before memoizing cancellation of the shared output and both tracks.
+    if (!initializing) void cancel();
   };
   const throwIfCancelled = (): void => {
     if (!options.signal?.aborted) return;
@@ -1082,8 +1569,8 @@ async function remuxPreparedPairToFile(
 
   try {
     throwIfCancelled();
-    const writable = await handle.createWritable();
-    fileTarget = createDeferredCommitFileTarget(writable);
+    const writable = await openMergeWritable(handle, options.signal);
+    fileTarget = createDeferredCommitFileTarget(writable, options.signal);
     throwIfCancelled();
     const target = new StreamTarget(fileTarget.stream, {
       chunked: true,
@@ -1097,7 +1584,7 @@ async function remuxPreparedPairToFile(
       prepared.plan.video,
       prepared.plan.audio,
     );
-    videoConversion = await Conversion.init({
+    videoConversion = await initialize(Conversion.init({
       input: prepared.video.input,
       output,
       tracks: 'all',
@@ -1109,8 +1596,9 @@ async function remuxPreparedPairToFile(
       trim: { start: timelineOriginSeconds },
       composable: true,
       showWarnings: false,
-    });
-    audioConversion = await Conversion.init({
+    }));
+    throwIfCancelled();
+    audioConversion = await initialize(Conversion.init({
       input: prepared.audio.input,
       output,
       tracks: 'all',
@@ -1122,7 +1610,9 @@ async function remuxPreparedPairToFile(
       trim: { start: timelineOriginSeconds },
       composable: true,
       showWarnings: false,
-    });
+    }));
+    initializing = false;
+    throwIfCancelled();
 
     if (
       !videoConversion.utilizedTracks.includes(prepared.video.track) ||
@@ -1135,53 +1625,82 @@ async function remuxPreparedPairToFile(
     assertPacketCopy(output, prepared.plan);
     applyOutputMetadata(output, options.metadata);
 
-    const videoByteCounter = new ByteRangeCounter();
-    const audioByteCounter = new ByteRangeCounter();
+    let readBytes = 0;
     const totalBytes = prepared.plan.estimatedInputBytes;
-    const reportRead = (): void => {
-      const readBytes = videoByteCounter.total + audioByteCounter.total;
+    const conversionRatios: [number, number] = [0, 0];
+    let processedSeconds: number | undefined;
+    const reportMux = (): void => {
       report(options, {
-        phase: output?.state === 'started' ? 'muxing' : 'fetching',
+        phase: 'muxing',
+        ratio: (conversionRatios[0] + conversionRatios[1]) / 2,
+        ...(processedSeconds === undefined ? {} : { processedSeconds }),
+        readBytes,
+        ...(totalBytes !== null ? { totalBytes } : {}),
+        message: '正在无损合并视频轨与音频轨…',
+      });
+    };
+    const reportRead = (bytes: number): void => {
+      readBytes = bytes;
+      // Packet reads can get ahead of conversion. Only conversion advances the mux ratio.
+      if (output?.state === 'started') {
+        reportMux();
+        return;
+      }
+      report(options, {
+        phase: 'fetching',
         ratio: totalBytes ? Math.min(1, readBytes / totalBytes) : null,
         readBytes,
         ...(totalBytes !== null ? { totalBytes } : {}),
         message: '正在读取并写入文件。',
       });
     };
-    const removeVideoRead = prepared.video.source.on('read', ({ start, end }) => {
-      videoByteCounter.add(start, end);
-      reportRead();
-    });
-    const removeAudioRead = prepared.audio.source.on('read', ({ start, end }) => {
-      audioByteCounter.add(start, end);
-      reportRead();
-    });
 
-    const conversionRatios: [number, number] = [0, 0];
-    const updateConversionProgress = (index: 0 | 1, ratio: number, processedSeconds: number) => {
+    const updateConversionProgress = (index: 0 | 1, ratio: number, trackSeconds: number) => {
       conversionRatios[index] = ratio;
-      report(options, {
-        phase: 'muxing',
-        ratio: (conversionRatios[0] + conversionRatios[1]) / 2,
-        processedSeconds,
-        message: '正在无损合并视频轨与音频轨…',
-      });
+      if (Number.isFinite(trackSeconds)) {
+        processedSeconds = Math.max(processedSeconds ?? trackSeconds, trackSeconds);
+      }
+      reportMux();
     };
-    videoConversion.onProgress = (ratio, seconds) => updateConversionProgress(0, ratio, seconds);
-    audioConversion.onProgress = (ratio, seconds) => updateConversionProgress(1, ratio, seconds);
+    // Mediabunny may scan for missing duration metadata when progress is enabled.
+    if (options.onProgress) {
+      videoConversion.onProgress = (ratio, seconds) => updateConversionProgress(0, ratio, seconds);
+      audioConversion.onProgress = (ratio, seconds) => updateConversionProgress(1, ratio, seconds);
+    }
 
+    const unsubscribe = options.onProgress ? subscribeMergeReads(prepared, reportRead) : undefined;
+    let converted = false;
     try {
       report(options, { phase: 'fetching', ratio: 0, message: '正在建立媒体读取流…' });
+      throwIfCancelled();
       await output.start();
+      throwIfCancelled();
       report(options, {
         phase: 'muxing',
         ratio: 0,
         message: '已确认无需转码，正在合并文件。',
       });
+      throwIfCancelled();
+      // Independent conversions otherwise let a small audio track run far
+      // ahead of video. Advance both against the same output timestamps so
+      // the MP4 muxer can write nearby chunks without buffering the file.
+      const duration = prepared.plan.estimatedDurationSeconds;
+      if (prepared.plan.container === 'mp4' && !prepared.plan.dynamicRangeVerification &&
+          duration != null && Number.isFinite(duration) && duration > 0) {
+        // Bound work even with sparse packets or an inflated duration.
+        const limit = Math.min(duration, 6 * 60 * 60);
+        for (let until = 0.25; until <= limit; until += 0.25) {
+          if (videoConversion.state === 'done' || audioConversion.state === 'done') break;
+          await Promise.all([videoConversion.execute({ until }), audioConversion.execute({ until })]);
+          throwIfCancelled();
+        }
+      }
+      // An estimate is never an end-of-stream condition. Completed
+      // conversions are idempotent and the remaining packets must drain.
       await Promise.all([videoConversion.execute(), audioConversion.execute()]);
+      converted = true;
     } finally {
-      removeVideoRead();
-      removeAudioRead();
+      unsubscribe?.(converted);
     }
 
     throwIfCancelled();
@@ -1190,9 +1709,8 @@ async function remuxPreparedPairToFile(
     output = null;
     throwIfCancelled();
 
-    // FileSystemWritableFileStream.close() is the atomic commit boundary. From this point onward
-    // the UI no longer offers cancellation, and late AbortSignals cannot turn a committed file
-    // into a misleading "cancelled" result.
+    // Do not tear down a native commit in flight. Final user files must finish
+    // readback; private files remain cancellable through their owner's signal.
     cancellationWindowOpen = false;
     options.signal?.removeEventListener('abort', onAbort);
     await fileTarget.commit();
@@ -1202,22 +1720,85 @@ async function remuxPreparedPairToFile(
       ratio: null,
       message: '正在重新读取文件并检查视频和音频。',
     });
-    const verification = await verifyOutput(handle, prepared.plan, options.metadata, options);
-    return { status: 'completed', plan: prepared.plan, verification };
+    const file = await readVerificationFile(handle, options);
+    const verification = await verifyOutputBlob(
+      file,
+      prepared.plan,
+      options.metadata,
+      afterCommitOptions(options),
+      needsStagedMp4TimingCheck(prepared) ? prepared : undefined,
+    );
+    onVerifiedFile?.(file);
+    return { completed: { status: 'completed', plan: prepared.plan, verification }, file };
   } catch (error) {
-    await cancel();
-    await fileTarget?.abort(error);
-    if (error instanceof ConversionCanceledError || cancellationRequested) {
+    await Promise.all([cancel(), fileTarget?.abort(error)]);
+    const failure = normalizeMergeError(error);
+    if (
+      failure.detail.reason !== 'PARSER_TIMEOUT' &&
+      (error instanceof ConversionCanceledError || cancellationRequested)
+    ) {
       throw mergeError('CANCELLED', '任务已取消，未生成已验证的完成文件。', {
         cause: error,
         canDownloadSeparately: true,
       });
     }
-    throw normalizeMergeError(error);
+    throw failure;
   } finally {
     options.signal?.removeEventListener('abort', onAbort);
-    prepared.dispose();
+    disposeInputs();
   }
+}
+
+async function scanCapturedTimeline(
+  prepared: PreparedMergePair,
+  options: RemuxOptions,
+  throwIfCancelled: () => void,
+) {
+  const totalBytes = prepared.plan.estimatedInputBytes;
+  const reportRead = (readBytes: number): void => {
+    report(options, {
+      phase: 'fetching',
+      ratio: totalBytes ? Math.min(1, readBytes / totalBytes) : null,
+      readBytes,
+      ...(totalBytes !== null ? { totalBytes } : {}),
+      message: '正在整理缓存时间轴…',
+    });
+  };
+  const unsubscribe = options.onProgress ? subscribeMergeReads(prepared, reportRead) : undefined;
+  let scanned = false;
+
+  try {
+    report(options, {
+      phase: 'fetching',
+      ratio: 0,
+      message: '正在识别并整理缓存中的 GOP 与音频区间…',
+    });
+    const videoSink = new EncodedPacketSink(prepared.video.track);
+    const audioSink = new EncodedPacketSink(prepared.audio.track);
+    const [videoGops, audioRuns, videoDecoderConfig, audioDecoderConfig, rotation] =
+      await Promise.all([
+        scanCapturedVideoGops(videoSink, throwIfCancelled),
+        scanCapturedAudioRuns(audioSink, throwIfCancelled),
+        prepared.video.track.getDecoderConfig(),
+        prepared.audio.track.getDecoderConfig(),
+        prepared.video.track.getRotation(),
+      ]);
+    scanned = true;
+    return { videoSink, audioSink, videoGops, audioRuns, videoDecoderConfig, audioDecoderConfig, rotation };
+  } finally {
+    unsubscribe?.(scanned);
+  }
+}
+
+/** Preserve Math.min semantics without making every GOP/run a call argument. */
+function capturedTimelineMinimum(
+  video: readonly { value: { minTimestamp: number } }[],
+  audio: readonly { value: { minTimestamp: number } }[],
+): number {
+  let minimum = Infinity;
+  for (const { value } of video) minimum = Math.min(minimum, value.minTimestamp);
+  for (const { value } of audio) minimum = Math.min(minimum, value.minTimestamp);
+  return minimum;
 }
 
 /**
@@ -1231,6 +1812,8 @@ async function remuxPreparedPairToFile(
 async function remuxCapturedPreparedPairToFile(
   prepared: PreparedMergePair,
   handle: FileSystemFileHandleLike,
+  sourceVideo: Blob,
+  sourceAudio: Blob,
   options: RemuxOptions = {},
 ): Promise<CompletedRemux> {
   let fileTarget: DeferredCommitFileTarget | null = null;
@@ -1246,6 +1829,7 @@ async function remuxCapturedPreparedPairToFile(
   const onAbort = () => {
     if (!cancellationWindowOpen) return;
     cancellationRequested = true;
+    void fileTarget?.abort(options.signal?.reason);
     prepared.dispose();
     void cancel();
   };
@@ -1256,49 +1840,10 @@ async function remuxCapturedPreparedPairToFile(
   };
   options.signal?.addEventListener('abort', onAbort, { once: true });
 
-  const videoByteCounter = new ByteRangeCounter();
-  const audioByteCounter = new ByteRangeCounter();
-  const totalBytes = prepared.plan.estimatedInputBytes;
-  let scanningTimeline = true;
-  const reportRead = (): void => {
-    if (!scanningTimeline) return;
-    const readBytes = videoByteCounter.total + audioByteCounter.total;
-    report(options, {
-      phase: 'fetching',
-      ratio: totalBytes ? Math.min(1, readBytes / totalBytes) : null,
-      readBytes,
-      ...(totalBytes !== null ? { totalBytes } : {}),
-      message: '正在整理缓存时间轴…',
-    });
-  };
-  const removeVideoRead = prepared.video.source.on('read', ({ start, end }) => {
-    videoByteCounter.add(start, end);
-    reportRead();
-  });
-  const removeAudioRead = prepared.audio.source.on('read', ({ start, end }) => {
-    audioByteCounter.add(start, end);
-    reportRead();
-  });
-
   try {
     throwIfCancelled();
-    report(options, {
-      phase: 'fetching',
-      ratio: 0,
-      message: '正在识别并整理缓存中的 GOP 与音频区间…',
-    });
-
-    const videoSink = new EncodedPacketSink(prepared.video.track);
-    const audioSink = new EncodedPacketSink(prepared.audio.track);
-    const [videoGops, audioRuns, videoDecoderConfig, audioDecoderConfig, rotation] =
-      await Promise.all([
-        scanCapturedVideoGops(videoSink, throwIfCancelled),
-        scanCapturedAudioRuns(audioSink, throwIfCancelled),
-        prepared.video.track.getDecoderConfig(),
-        prepared.audio.track.getDecoderConfig(),
-        prepared.video.track.getRotation(),
-      ]);
-    scanningTimeline = false;
+    const { videoSink, audioSink, videoGops, audioRuns, videoDecoderConfig, audioDecoderConfig, rotation } =
+      await scanCapturedTimeline(prepared, options, throwIfCancelled);
     throwIfCancelled();
 
     const videoPlan = planCapturedVideoGops(
@@ -1334,10 +1879,7 @@ async function remuxCapturedPreparedPairToFile(
       );
     }
 
-    const timelineOrigin = Math.min(
-      ...videoPlan.ordered.map(({ value }) => value.minTimestamp),
-      ...audioPlan.ordered.map(({ value }) => value.minTimestamp),
-    );
+    const timelineOrigin = capturedTimelineMinimum(videoPlan.ordered, audioPlan.ordered);
     if (!Number.isFinite(timelineOrigin)) {
       throw mergeError('TIMELINE_MISMATCH', '缓存轨缺少有效时间戳。', {
         canDownloadSeparately: true,
@@ -1356,8 +1898,8 @@ async function remuxCapturedPreparedPairToFile(
       ],
     };
 
-    const writable = await handle.createWritable();
-    fileTarget = createDeferredCommitFileTarget(writable);
+    const writable = await openMergeWritable(handle, options.signal);
+    fileTarget = createDeferredCommitFileTarget(writable, options.signal);
     throwIfCancelled();
     const target = new StreamTarget(fileTarget.stream, {
       chunked: true,
@@ -1521,21 +2063,39 @@ async function remuxCapturedPreparedPairToFile(
       ratio: null,
       message: '正在重新读取文件并检查视频和音频。',
     });
-    const verification = await verifyOutput(handle, repairedPlan, options.metadata, options);
+    if (repairedPlan.dynamicRangeVerification) {
+      // Verify one committed snapshot against both original tracks. A repaired
+      // sequence that cannot prove packet equivalence must not be published.
+      const readback = afterCommitOptions(options);
+      return await verifyStagedDynamicRangeOutput(
+        sourceVideo,
+        sourceAudio,
+        await readVerificationFile(handle, readback),
+        { status: 'completed', plan: repairedPlan },
+        undefined,
+        options.metadata,
+        readback,
+      );
+    }
+    const verification = await verifyOutput(
+      handle,
+      repairedPlan,
+      options.metadata,
+      afterCommitOptions(options),
+    );
     return { status: 'completed', plan: repairedPlan, verification };
   } catch (error) {
     await cancel();
     await fileTarget?.abort(error);
-    if (cancellationRequested) {
+    const failure = normalizeMergeError(error);
+    if (cancellationRequested && failure.detail.reason !== 'PARSER_TIMEOUT') {
       throw mergeError('CANCELLED', '任务已取消，未生成已验证的完成文件。', {
         cause: error,
         canDownloadSeparately: true,
       });
     }
-    throw normalizeMergeError(error);
+    throw failure;
   } finally {
-    removeVideoRead();
-    removeAudioRead();
     options.signal?.removeEventListener('abort', onAbort);
     prepared.dispose();
   }
@@ -1546,13 +2106,16 @@ export async function remuxSeparateTracksToFile(
   handle: FileSystemFileHandleLike,
   options: RemuxOptions = {},
 ): Promise<CompletedRemux> {
+  options = { ...options };
+  request = structuredClone(request);
   report(options, {
     phase: 'probing',
     ratio: null,
     message: '正在重新确认来源、DRM 与轨道信息…',
   });
   const prepared = await prepareMergePair(request, options);
-  return remuxPreparedPairToFile(prepared, handle, options);
+  const { completed } = await remuxPreparedPairToFile(prepared, handle, options);
+  return completed;
 }
 
 export async function remuxCapturedBlobsToFile(
@@ -1561,21 +2124,71 @@ export async function remuxCapturedBlobsToFile(
   handle: FileSystemFileHandleLike,
   options: CapturedBlobRemuxOptions = {},
 ): Promise<CapturedBlobRemuxResult> {
-  report(options, {
-    phase: 'probing',
-    ratio: null,
-    message: '正在检查本地缓存轨、DRM 与时间轴…',
+  options = { ...options };
+  return withBlobReadScope(async (scope) => {
+    videoBlob = scope.own(videoBlob);
+    audioBlob = scope.own(audioBlob);
+    handle = scope.handle(handle);
+    report(options, {
+      phase: 'probing',
+      ratio: null,
+      message: '正在检查本地缓存轨、DRM 与时间轴…',
+    });
+    const prepared = await prepareCapturedBlobPair(videoBlob, audioBlob, options);
+    const completed = await remuxCapturedPreparedPairToFile(
+      prepared, handle, videoBlob, audioBlob, options,
+    );
+    return {
+      status: 'completed',
+      container: completed.plan.container,
+      extension: completed.plan.extension,
+      mimeType: completed.plan.mimeType,
+      sizeBytes: completed.verification.sizeBytes,
+      durationSeconds: completed.verification.durationSeconds,
+    };
   });
-  const prepared = await prepareCapturedBlobPair(videoBlob, audioBlob, options);
-  const completed = await remuxCapturedPreparedPairToFile(prepared, handle, options);
-  return {
-    status: 'completed',
-    container: completed.plan.container,
-    extension: completed.plan.extension,
-    mimeType: completed.plan.mimeType,
-    sizeBytes: completed.verification.sizeBytes,
-    durationSeconds: completed.verification.durationSeconds,
-  };
+}
+
+/** Remux a complete, provenance-checked MP4 append window to a staging file. */
+export {
+  CAPTURED_WINDOW_MAX_INPUT_BYTES,
+  CAPTURED_WINDOW_MAX_OUTPUT_BYTES,
+} from './captured-window-limits';
+
+export async function remuxCapturedWindowToFile(
+  videoBlob: Blob,
+  audioBlob: Blob,
+  handle: FileSystemFileHandleLike,
+  endMicroseconds: number,
+  options: CapturedBlobRemuxOptions = {},
+): Promise<CapturedBlobRemuxResult> {
+  options = { ...options };
+  return withBlobReadScope(async (scope) => {
+    try {
+      const blob = scope.own(
+        await buildCapturedWindowMp4(
+          scope.own(videoBlob),
+          scope.own(audioBlob),
+          endMicroseconds,
+          options,
+          (output) => applyOutputMetadata(output, options.metadata),
+        ),
+      );
+      const target = scope.handle(handle);
+      await publishVerifiedBlob(blob, target, options);
+      await verifyCopiedBlob(blob, target, options, '窗口合并文件写入后的字节校验失败。');
+      return {
+        status: 'completed',
+        container: 'mp4',
+        extension: '.mp4',
+        mimeType: 'video/mp4',
+        sizeBytes: blob.size,
+        durationSeconds: endMicroseconds / 1_000_000,
+      };
+    } catch (error) {
+      throw normalizeMergeError(error);
+    }
+  });
 }
 
 /**
@@ -1585,6 +2198,9 @@ export async function remuxCapturedBlobsToFile(
  * not pass through captured-fragment overlap repair. Local inspection and
  * packet-copy are projected onto one continuous mux phase; the preceding
  * network download remains a separate fetching phase.
+ *
+ * The output callback receives the exact final File while its read scope is
+ * open. A later consumer needs a native Blob derived during that callback.
  */
 export async function remuxStagedBlobsToFile(
   videoBlob: Blob,
@@ -1592,202 +2208,266 @@ export async function remuxStagedBlobsToFile(
   handle: FileSystemFileHandleLike,
   downloadedBytes: number,
   options: CapturedBlobRemuxOptions = {},
+  onVerifiedOutput?: (file: File) => void,
 ): Promise<CompletedRemux> {
-  report(options, {
-    phase: 'muxing',
-    ratio: 0,
-    readBytes: downloadedBytes,
-    totalBytes: downloadedBytes,
-    message: '下载完成，正在检查本地媒体轨道…',
-  });
-  const { onProgress, ...forwardedOptions } = options;
-  const remuxOptions: RemuxOptions = {
-    ...forwardedOptions,
-    ...(onProgress
-      ? {
-          onProgress: (progress: RemuxProgress) =>
-            onProgress(stagedLocalProgress(progress, downloadedBytes)),
-        }
-      : {}),
-  };
-  const prepared = await prepareCapturedBlobPair(videoBlob, audioBlob, {
-    ...options,
-    ...remuxOptions,
-    allowDolbyVisionPassthrough: true,
-  });
+  options = { ...options };
+  return withBlobReadScope(async (scope) => {
+    videoBlob = scope.own(videoBlob);
+    audioBlob = scope.own(audioBlob);
+    handle = scope.handle(handle);
+    report(options, {
+      phase: 'muxing',
+      stage: 'local-media-preparation',
+      ratio: 0,
+      readBytes: downloadedBytes,
+      totalBytes: downloadedBytes,
+      message: '下载完成，正在检查本地媒体轨道…',
+    });
+    const { onProgress, ...forwardedOptions } = options;
+    const remuxOptions: RemuxOptions = {
+      ...forwardedOptions,
+      ...(onProgress
+        ? {
+            onProgress: (progress: RemuxProgress) =>
+              onProgress(stagedLocalProgress(progress, downloadedBytes)),
+          }
+        : {}),
+    };
+    const prepared = await prepareCapturedBlobPair(videoBlob, audioBlob, {
+      ...options,
+      ...remuxOptions,
+      allowDolbyVisionPassthrough: true,
+    });
 
-  let fragmentTimeline: Awaited<ReturnType<typeof inspectFragmentPresentationTimeline>> = null;
-  try {
-    if (prepared.plan.dynamicRangeVerification) {
-      fragmentTimeline = await inspectFragmentPresentationTimeline(videoBlob, options.signal);
-    }
-  } catch (error) {
-    prepared.dispose();
-    throw error;
-  }
-  const isDolbyVision = prepared.plan.dynamicRangeVerification?.range === 'Dolby Vision';
-  if (isDolbyVision || fragmentTimeline) {
-    const dynamicRange = prepared.plan.dynamicRangeVerification!;
-    let privateOutput: Awaited<ReturnType<typeof createPrivateMergeOutput>> | null = null;
-    let handedToRemuxer = false;
+    let fragmentTimeline: FragmentPresentationTimeline | null = null;
     try {
-      privateOutput = await createPrivateMergeOutput();
-      handedToRemuxer = true;
-      const completed = await remuxPreparedPairToFile(prepared, privateOutput.handle, remuxOptions);
-      const temporaryBlob = await privateOutput.getBlob();
-      let restoredBlob: Blob = temporaryBlob;
+      if (prepared.plan.dynamicRangeVerification) {
+        fragmentTimeline = await inspectFragmentPresentationTimeline(videoBlob, options.signal);
+      }
+    } catch (error) {
+      prepared.dispose();
+      throw error;
+    }
+    const sourceFragments: SourceFragmentObservation = { blob: videoBlob, timeline: fragmentTimeline };
+    const isDolbyVision = prepared.plan.dynamicRangeVerification?.range === 'Dolby Vision';
+    if (isDolbyVision || fragmentTimeline) {
+      const dynamicRange = prepared.plan.dynamicRangeVerification!;
+      let privateOutput: Awaited<ReturnType<typeof createPrivateMergeOutput>> | null = null;
+      let handedToRemuxer = false;
       try {
-        if (isDolbyVision) {
+        privateOutput = await createPrivateMergeOutput();
+        const privateHandle = scope.handle(privateOutput.handle);
+        handedToRemuxer = true;
+        const { completed, file } = await remuxPreparedPairToFile(
+          prepared,
+          privateHandle,
+          { ...remuxOptions, outputDisposition: 'temporary' },
+        );
+        // Restore metadata from the exact snapshot checked by the base remux.
+        const temporaryBlob = file.slice(0, file.size, 'video/mp4');
+        let restoredBlob: Blob = temporaryBlob;
+        try {
+          if (isDolbyVision) {
+            report(options, {
+              phase: 'verifying',
+              stage: 'dv-restore',
+              ratio: null,
+              message: '正在恢复并检查 Dolby Vision 配置…',
+            });
+            restoredBlob = await transplantDolbyVisionSampleEntry(
+              videoBlob,
+              temporaryBlob,
+              options.signal,
+            );
+          }
+        } catch (error) {
+          checkMergeAborted(options.signal);
+          throw mergeError(
+            'DYNAMIC_RANGE_UNVERIFIED',
+            '无法安全恢复 Dolby Vision 视频样本项；未发布合并文件，可分别保存原始轨道。',
+            {
+              reason: 'DV_RESTORE_FAILED',
+              stage: 'dv-restore',
+              cause: error,
+              canDownloadSeparately: true,
+              dynamicRangeCapability: {
+                range: 'Dolby Vision',
+                browserVerifiedMerge: false,
+                originalVideoTrackFallback: true,
+                nativeHelper: unavailableNativeFfmpegHelper(),
+              },
+            },
+          );
+        }
+        if (fragmentTimeline) {
+          const sourceTimeline = await inspectIsoBmffTimeline(videoBlob, options.signal, 'video');
+          const edit = sourceTimeline?.tracks.find(
+            (track) => track.id === fragmentTimeline.trackId,
+          )?.edit;
+          const editOffset =
+            edit && sourceTimeline
+              ? (Math.round(
+                  (edit.emptyDuration / sourceTimeline.movieTimescale) * fragmentTimeline.timescale,
+                ) -
+                  edit.mediaTime) /
+                fragmentTimeline.timescale
+              : 0;
+          const origin = sharedTimelineOriginSeconds(prepared.plan.video, prepared.plan.audio);
+          const final = fragmentTimeline.finalPresentation;
           report(options, {
             phase: 'verifying',
-            stage: 'dv-restore',
+            stage: 'verify-video',
             ratio: null,
-            message: '正在恢复并检查 Dolby Vision 配置…',
+            message: '正在保留最后呈现帧的原始结束时间…',
           });
-          restoredBlob = await transplantDolbyVisionSampleEntry(videoBlob, temporaryBlob);
-        }
-      } catch (error) {
-        throw mergeError(
-          'DYNAMIC_RANGE_UNVERIFIED',
-          '无法安全恢复 Dolby Vision 视频样本项；未发布合并文件，可分别保存原始轨道。',
-          {
-            reason: 'DV_RESTORE_FAILED',
-            stage: 'dv-restore',
-            cause: error,
-            canDownloadSeparately: true,
-            dynamicRangeCapability: {
-              range: 'Dolby Vision',
-              browserVerifiedMerge: false,
-              originalVideoTrackFallback: true,
-              nativeHelper: unavailableNativeFfmpegHelper(),
+          restoredBlob = await restoreFinalPresentationDuration(
+            restoredBlob,
+            {
+              sampleIndex: final.index,
+              sampleCount: fragmentTimeline.samples.length,
+              timescale: fragmentTimeline.timescale,
+              durationTicks: final.durationTicks,
+              timestampSeconds:
+                final.timestampTicks / fragmentTimeline.timescale + editOffset - origin,
             },
-          },
-        );
-      }
-      if (fragmentTimeline) {
-        const sourceTimeline = await inspectIsoBmffTimeline(videoBlob, options.signal, 'video');
-        const edit = sourceTimeline?.tracks.find(
-          (track) => track.id === fragmentTimeline.trackId,
-        )?.edit;
-        const editOffset =
-          edit && sourceTimeline
-            ? (Math.round(
-                (edit.emptyDuration / sourceTimeline.movieTimescale) * fragmentTimeline.timescale,
-              ) -
-                edit.mediaTime) /
-              fragmentTimeline.timescale
-            : 0;
-        const origin = sharedTimelineOriginSeconds(prepared.plan.video, prepared.plan.audio);
-        const final = fragmentTimeline.finalPresentation;
+            options.signal,
+          );
+        }
         report(options, {
           phase: 'verifying',
-          stage: 'verify-video',
           ratio: null,
-          message: '正在保留最后呈现帧的原始结束时间…',
+          readBytes: downloadedBytes,
+          totalBytes: downloadedBytes,
+          message: '正在复验动态范围配置、完整视频包与呈现时间轴…',
         });
-        restoredBlob = await restoreFinalPresentationDuration(
-          restoredBlob,
-          {
-            sampleIndex: final.index,
-            sampleCount: fragmentTimeline.samples.length,
-            timescale: fragmentTimeline.timescale,
-            durationTicks: final.durationTicks,
-            timestampSeconds:
-              final.timestampTicks / fragmentTimeline.timescale + editOffset - origin,
-          },
-          options.signal,
-        );
-      }
-      report(options, {
-        phase: 'verifying',
-        ratio: null,
-        readBytes: downloadedBytes,
-        totalBytes: downloadedBytes,
-        message: '正在复验动态范围配置、完整视频包与呈现时间轴…',
-      });
-      let verified: CompletedRemux;
-      try {
-        verified = await verifyStagedDynamicRangeOutput(
-          videoBlob,
-          audioBlob,
-          restoredBlob,
-          completed,
-          options.metadata,
-          options,
-        );
-      } catch (error) {
-        if (error instanceof MergeError) throw error;
-        throw mergeError(
-          'DYNAMIC_RANGE_UNVERIFIED',
-          `${dynamicRange.range} 合并输出无法完成严格复验；未发布文件，可分别保存原始轨道。`,
-          {
-            reason: 'VERIFICATION_INCOMPLETE',
-            stage: 'verify-output',
-            cause: error,
-            canDownloadSeparately: true,
-            dynamicRangeCapability: {
-              range: dynamicRange.range,
-              browserVerifiedMerge: false,
-              originalVideoTrackFallback: true,
-              nativeHelper: unavailableNativeFfmpegHelper(),
+        let verified: CompletedRemux;
+        try {
+          verified = await verifyStagedDynamicRangeOutput(
+            videoBlob,
+            audioBlob,
+            restoredBlob,
+            completed,
+            sourceFragments,
+            options.metadata,
+            options,
+          );
+        } catch (error) {
+          const normalized = normalizeMergeError(error);
+          if (error instanceof MergeError || normalized.detail.code === 'CANCELLED')
+            throw normalized;
+          throw mergeError(
+            'DYNAMIC_RANGE_UNVERIFIED',
+            `${dynamicRange.range} 合并输出无法完成严格复验；未发布文件，可分别保存原始轨道。`,
+            {
+              reason: 'VERIFICATION_INCOMPLETE',
+              stage: 'verify-output',
+              cause: error,
+              canDownloadSeparately: true,
+              dynamicRangeCapability: {
+                range: dynamicRange.range,
+                browserVerifiedMerge: false,
+                originalVideoTrackFallback: true,
+                nativeHelper: unavailableNativeFfmpegHelper(),
+              },
             },
-          },
-        );
+          );
+        }
+        // The user-visible destination is not opened until all strict evidence
+        // checks above have succeeded.
+        await publishVerifiedBlob(restoredBlob, handle, options, 'verifying');
+        report(options, {
+          phase: 'verifying',
+          stage: 'verify-output',
+          ratio: null,
+          readBytes: downloadedBytes,
+          totalBytes: downloadedBytes,
+          message: '正在复核最终保存的动态范围视频文件…',
+        });
+        try {
+          const file = await readVerificationFile(handle, options);
+          const result = await verifyStagedDynamicRangeOutput(
+            videoBlob,
+            audioBlob,
+            file,
+            verified,
+            sourceFragments,
+            options.metadata,
+            afterCommitOptions(options),
+          );
+          onVerifiedOutput?.(file);
+          return result;
+        } catch (error) {
+          const normalized = normalizeMergeError(error);
+          if (error instanceof MergeError || normalized.detail.code === 'CANCELLED')
+            throw normalized;
+          throw mergeError(
+            'OUTPUT_VERIFY_FAILED',
+            `最终保存的 ${dynamicRange.range} 文件未通过读回复验，任务不会标记为成功。`,
+            {
+              cause: error,
+              canDownloadSeparately: true,
+              reason: 'OUTPUT_READBACK_FAILED',
+              stage: 'verify-output',
+            },
+          );
+        }
+      } finally {
+        if (!handedToRemuxer) prepared.dispose();
+        await scope.close();
+        await privateOutput?.remove().catch(() => undefined);
       }
-      // The user-visible destination is not opened until all strict evidence
-      // checks above have succeeded.
-      await publishVerifiedBlob(restoredBlob, handle, options);
-      report(options, {
-        phase: 'verifying',
-        ratio: null,
-        readBytes: downloadedBytes,
-        totalBytes: downloadedBytes,
-        message: '正在复核最终保存的动态范围视频文件…',
-      });
-      try {
-        return await verifyStagedDynamicRangeOutput(
-          videoBlob,
-          audioBlob,
-          await handle.getFile(),
-          verified,
-          options.metadata,
-          options,
-        );
-      } catch (error) {
-        if (error instanceof MergeError) throw error;
-        throw mergeError(
-          'OUTPUT_VERIFY_FAILED',
-          `最终保存的 ${dynamicRange.range} 文件未通过读回复验，任务不会标记为成功。`,
-          {
-            cause: error,
-            canDownloadSeparately: true,
-            reason: 'OUTPUT_READBACK_FAILED',
-            stage: 'verify-output',
-          },
-        );
-      }
-    } finally {
-      if (!handedToRemuxer) prepared.dispose();
-      await privateOutput?.remove().catch(() => undefined);
     }
-  }
 
-  const completed = await remuxPreparedPairToFile(prepared, handle, remuxOptions);
-  report(options, {
-    phase: 'verifying',
-    ratio: null,
-    readBytes: downloadedBytes,
-    totalBytes: downloadedBytes,
-    message: completed.plan.dynamicRangeVerification
-      ? `正在核对 ${completed.plan.dynamicRangeVerification.range} 配置、色彩元数据与视频 packet…`
-      : '正在完成文件检查。',
+    if (needsStagedMp4TimingCheck(prepared) && remuxOptions.outputDisposition !== 'temporary') {
+      let privateOutput: Awaited<ReturnType<typeof createPrivateMergeOutput>> | undefined;
+      try {
+        privateOutput = await createPrivateMergeOutput();
+        const { completed, file: verifiedFile } = await remuxPreparedPairToFile(
+          prepared,
+          scope.handle(privateOutput.handle),
+          { ...remuxOptions, outputDisposition: 'temporary' },
+        );
+        await publishVerifiedBlob(verifiedFile, handle, options, 'verifying');
+        report(options, {
+          phase: 'verifying',
+          stage: 'verify-output',
+          ratio: null,
+          message: '正在核对保存文件与已验证的媒体。',
+        });
+        const file = await verifyCopiedBlob(verifiedFile, handle, options, '合并文件写入后的字节校验失败。');
+        onVerifiedOutput?.(file);
+        return completed;
+      } finally {
+        prepared.dispose();
+        await scope.close();
+        await privateOutput?.remove().catch(() => undefined);
+      }
+    }
+    const { completed, file } = await remuxPreparedPairToFile(
+      prepared,
+      handle,
+      remuxOptions,
+      prepared.plan.dynamicRangeVerification ? undefined : onVerifiedOutput,
+    );
+    if (!completed.plan.dynamicRangeVerification) return completed;
+
+    report(options, {
+      phase: 'verifying',
+      ratio: null,
+      readBytes: downloadedBytes,
+      totalBytes: downloadedBytes,
+      message: `正在核对 ${completed.plan.dynamicRangeVerification.range} 配置、色彩元数据与视频 packet…`,
+    });
+    const result = await verifyStagedDynamicRangeOutput(
+      videoBlob,
+      audioBlob,
+      file,
+      completed,
+      sourceFragments,
+      options.metadata,
+      afterCommitOptions(options),
+    );
+    onVerifiedOutput?.(file);
+    return result;
   });
-  return verifyStagedDynamicRangeOutput(
-    videoBlob,
-    audioBlob,
-    await handle.getFile(),
-    completed,
-    options.metadata,
-    options,
-  );
 }
